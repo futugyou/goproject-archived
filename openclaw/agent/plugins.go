@@ -22,7 +22,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Microsoft/go-winio"
 	"github.com/futugyou/openclaw/core"
 	"github.com/futugyou/openclaw/util"
 	"github.com/shirou/gopsutil/v4/process"
@@ -327,7 +326,7 @@ func (s *SocketBridgeTransport) Prepare(ctx context.Context) error {
 
 	if runtime.GOOS == "windows" {
 		pipePath := `\\.\pipe\` + s.pipeName
-		l, err := winio.ListenPipe(pipePath, nil)
+		l, err := util.ListenWindowsPipe(pipePath)
 		if err != nil {
 			return fmt.Errorf("failed to listen on windows pipe: %w", err)
 		}

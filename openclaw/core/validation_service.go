@@ -326,7 +326,7 @@ func (s *SetupVerificationService) buildStorageFreeSpaceCheck(config *GatewayCon
 		return item
 	}
 
-	availableBytes, err := getDiskFreeSpace(absPath)
+	availableBytes, err := util.GetDiskFreeSpace(absPath)
 	if err != nil {
 		item.Status = "skip"
 		item.Summary = "Storage free space could not be determined."

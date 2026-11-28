@@ -1,17 +1,19 @@
 //go:build windows
 
-package core
+package util
 
 import (
 	"fmt"
+	"net"
 	"os/exec"
 	"syscall"
 
+	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 )
 
 // 在 Windows 下，利用系统的 taskkill /T /F 斩草除根
-func killProcessTree(cmd *exec.Cmd) {
+func KillProcessTree(cmd *exec.Cmd) {
 	if cmd.Process != nil {
 		killCmd := exec.Command("taskkill", "/F", "/T", "/PID", fmt.Sprintf("%d", cmd.Process.Pid))
 		_ = killCmd.Run()
@@ -19,13 +21,13 @@ func killProcessTree(cmd *exec.Cmd) {
 }
 
 // 在 Windows 下，配置隐藏窗口
-func configureSysProcAttr(cmd *exec.Cmd) {
+func ConfigureSysProcAttr(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow: true,
 	}
 }
 
-func getDiskFreeSpace(path string) (uint64, error) {
+func GetDiskFreeSpace(path string) (uint64, error) {
 	var freeBytesAvailable uint64
 	pathPtr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
@@ -36,4 +38,8 @@ func getDiskFreeSpace(path string) (uint64, error) {
 		return 0, err
 	}
 	return freeBytesAvailable, nil
+}
+
+func ListenWindowsPipe(pipePath string) (net.Listener, error) {
+	return winio.ListenPipe(pipePath, nil)
 }

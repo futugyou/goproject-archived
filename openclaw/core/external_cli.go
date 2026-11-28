@@ -1029,7 +1029,7 @@ func (r *ExternalCliRunner) Execute(ctx context.Context, command *ExternalCliPre
 		}
 	}
 
-	configureSysProcAttr(cmd)
+	util.ConfigureSysProcAttr(cmd)
 
 	// 重定向标准输出流
 	stdoutPipe, err := cmd.StdoutPipe()
@@ -1087,7 +1087,7 @@ func (r *ExternalCliRunner) Execute(ctx context.Context, command *ExternalCliPre
 			exitCode = -1
 			errMsg = "External CLI command timed out."
 
-			killProcessTree(cmd)
+			util.KillProcessTree(cmd)
 		} else {
 			// 提取 Exit Code
 			if exitError, ok := waitErr.(*exec.ExitError); ok {
