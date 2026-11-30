@@ -7,7 +7,7 @@ require github.com/google/uuid v1.6.0
 require (
 	charm.land/bubbles/v2 v2.2.1
 	charm.land/huh/v2 v2.0.3
-	charm.land/lipgloss/v2 v2.1.0
+	charm.land/lipgloss/v2 v2.1.1
 	github.com/Microsoft/go-winio v0.6.4
 	github.com/eclipse/paho.golang v0.24.0
 	github.com/emersion/go-imap/v2 v2.0.0-beta.9
