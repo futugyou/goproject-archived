@@ -118,21 +118,22 @@ type DingTalkChannel struct {
 	httpclient      *http.Client
 	logger          *slog.Logger
 	runtimeOverride *core.DingTalkChannelConfig
+
+	lifecycleMu sync.Mutex
+	cancelFunc  context.CancelFunc
+	done        chan struct{}
+
+	stateMu         sync.RWMutex
 	sessionWebhooks map[string]SessionWebhookState
-
-	appKey      string
-	appSecret   string
-	appId       string
-	accessToken string
-	tokenExpiry time.Time
-	botUserId   string
-
-	dedup map[string]int64
+	appKey          string
+	appSecret       string
+	appId           string
+	accessToken     string
+	tokenExpiry     time.Time
+	botUserId       string
+	dedup           map[string]int64
 
 	onMessageHandler core.ChannelMessageHandler
-
-	cancelFunc context.CancelFunc
-	mu         sync.Mutex
 }
 
 func NewDingTalkChannel(initialConfig core.DingTalkChannelConfig, logger *slog.Logger, httpclient *http.Client) *DingTalkChannel {
@@ -146,27 +147,15 @@ func NewDingTalkChannel(initialConfig core.DingTalkChannelConfig, logger *slog.L
 	return &DingTalkChannel{initialConfig: initialConfig, logger: logger, httpclient: httpclient}
 }
 
-func (d *DingTalkChannel) Restart(ctx context.Context) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+func (d *DingTalkChannel) Restart(pctx context.Context) error {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
 
-	if d.cancelFunc != nil {
-		d.cancelFunc()
-	}
+	cancel, done := d.detachLoopLocked()
+	d.stopAndWait(context.Background(), cancel, done)
 
-	cfg := d.GetEffectiveConfig()
-	if !cfg.Enabled {
-		d.logger.Info("DingTalk channel is disabled; set Enabled=true via admin API to activate.")
-		return nil
-	}
-
-	d.resolveCredentials(cfg)
-	if !d.validateCredentials() {
-		return nil
-	}
-
-	go d.runStreamLoop(ctx)
-	return nil
+	d.resetRuntimeState()
+	return d.startLocked(pctx)
 }
 
 func (d *DingTalkChannel) ChannelId() string {
@@ -174,9 +163,65 @@ func (d *DingTalkChannel) ChannelId() string {
 }
 
 func (d *DingTalkChannel) Close(ctx context.Context) error {
-	if d.cancelFunc != nil {
-		d.cancelFunc()
+	d.lifecycleMu.Lock()
+	cancel, done := d.detachLoopLocked()
+	d.lifecycleMu.Unlock()
+
+	d.stopAndWait(ctx, cancel, done)
+	return nil
+}
+
+func (d *DingTalkChannel) detachLoopLocked() (context.CancelFunc, chan struct{}) {
+	cancel := d.cancelFunc
+	done := d.done
+	d.cancelFunc = nil
+	d.done = nil
+	return cancel, done
+}
+
+func (d *DingTalkChannel) stopAndWait(ctx context.Context, cancel context.CancelFunc, done chan struct{}) {
+	if cancel != nil {
+		cancel()
 	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+}
+func (d *DingTalkChannel) resetRuntimeState() {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+
+	d.accessToken = ""
+	d.tokenExpiry = time.Time{}
+	d.botUserId = ""
+	d.sessionWebhooks = make(map[string]SessionWebhookState)
+	d.dedup = make(map[string]int64)
+}
+
+func (d *DingTalkChannel) startLocked(pctx context.Context) error {
+	cfg := d.GetEffectiveConfig()
+	if !cfg.Enabled {
+		d.logger.Info("DingTalk channel is disabled; set Enabled=true via admin API to activate.")
+		return nil
+	}
+
+	d.stateMu.Lock()
+	d.resolveCredentials(cfg)
+	ok := d.validateCredentials()
+	d.stateMu.Unlock()
+	if !ok {
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(pctx)
+	done := make(chan struct{})
+	d.cancelFunc = cancel
+	d.done = done
+
+	go d.runStreamLoop(ctx, done)
 	return nil
 }
 
@@ -185,6 +230,9 @@ func (d *DingTalkChannel) GetMessageReceivedHandler() core.ChannelMessageHandler
 }
 
 func (d *DingTalkChannel) tryGetSessionWebhook(recipientId string) (string, bool) {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+
 	state, ok := d.sessionWebhooks[recipientId]
 	if !ok {
 		return "", false
@@ -207,7 +255,6 @@ func (d *DingTalkChannel) Send(ctx context.Context, message *core.OutboundMessag
 	if remaining != "" {
 		webhook, ok := d.tryGetSessionWebhook(message.RecipientId)
 		if ok {
-
 			content, _ := json.Marshal(DingTalkSessionWebhookMessage{
 				MsgType: "text",
 				Text:    DingTalkSessionWebhookText{Content: remaining},
@@ -282,7 +329,11 @@ func (d *DingTalkChannel) uploadMedia(ctx context.Context, data []byte, mediaTyp
 		return "", fmt.Errorf("build http request: %w", err)
 	}
 
-	req.Header.Set("Authorization", "Bearer "+d.accessToken)
+	d.stateMu.RLock()
+	token := d.accessToken
+	d.stateMu.RUnlock()
+
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
 	resp, err := d.httpclient.Do(req)
@@ -406,7 +457,11 @@ func (d *DingTalkChannel) sendDingTalkMessage(ctx context.Context, recipientId s
 		return err
 	}
 
-	req.Header.Set("Authorization", "Bearer "+d.accessToken)
+	d.stateMu.RLock()
+	token := d.accessToken
+	d.stateMu.RUnlock()
+
+	req.Header.Set("Authorization", "Bearer "+token)
 
 	resp, err := d.httpclient.Do(req)
 	if err != nil {
@@ -439,7 +494,12 @@ func (d *DingTalkChannel) sendDingTalkMessage(ctx context.Context, recipientId s
 }
 
 func (d *DingTalkChannel) refreshAccessToken(ctx context.Context) error {
-	if d.accessToken != "" && time.Now().Before(d.tokenExpiry.Add(-10*time.Minute)) {
+	d.stateMu.RLock()
+	accessToken := d.accessToken
+	tokenExpiry := d.tokenExpiry
+	d.stateMu.RUnlock()
+
+	if accessToken != "" && time.Now().Before(tokenExpiry.Add(-10*time.Minute)) {
 		return nil
 	}
 
@@ -480,8 +540,11 @@ func (d *DingTalkChannel) refreshAccessToken(ctx context.Context) error {
 		exp = 7200
 	}
 
+	d.stateMu.Lock()
 	d.accessToken = accessToken
 	d.tokenExpiry = time.Now().Add(time.Duration(exp) * time.Second)
+	d.stateMu.Unlock()
+
 	d.logger.Info(fmt.Sprintf("DingTalk Access Token refreshed (expires in %ds).", exp))
 	return nil
 }
@@ -491,9 +554,6 @@ func (d *DingTalkChannel) SetMessageReceivedHandler(handler core.ChannelMessageH
 }
 
 func (d *DingTalkChannel) Start(pctx context.Context) error {
-	ctx, cancel := context.WithCancel(pctx)
-	d.cancelFunc = cancel
-
 	cfg := d.GetEffectiveConfig()
 	if !cfg.Enabled {
 		d.logger.Info("DingTalk channel is disabled; set Enabled=true via admin API to activate.")
@@ -505,7 +565,15 @@ func (d *DingTalkChannel) Start(pctx context.Context) error {
 		return nil
 	}
 
-	go d.runStreamLoop(ctx)
+	ctx, cancel := context.WithCancel(pctx)
+	done := make(chan struct{})
+
+	d.stateMu.Lock()
+	d.cancelFunc = cancel
+	d.done = done
+	d.stateMu.Unlock()
+
+	go d.runStreamLoop(ctx, done)
 	return nil
 }
 
@@ -551,7 +619,9 @@ func (d *DingTalkChannel) openStreamConnection(ctx context.Context) (*DingTalkGa
 	return &opened, nil
 }
 
-func (d *DingTalkChannel) runStreamLoop(ctx context.Context) {
+func (d *DingTalkChannel) runStreamLoop(ctx context.Context, done chan struct{}) {
+	defer close(done)
+
 	backoff := 2 * time.Second
 	const maxBackoff = 60 * time.Second
 
@@ -790,7 +860,9 @@ func (d *DingTalkChannel) handleRobotCallback(ctx context.Context, ws *websocket
 	}
 
 	if botId := getString(data, "chatbotUserId"); botId != "" {
+		d.lifecycleMu.Lock()
 		d.botUserId = botId
+		d.lifecycleMu.Unlock()
 	}
 
 	if msgID != "" && !d.tryClaimDedup(msgID) {
@@ -921,7 +993,12 @@ func (d *DingTalkChannel) downloadDingTalkMedia(
 		d.logger.Warn("failed to create DingTalk media request", "msgId", msgID, "err", err)
 		return "", nil
 	}
-	req.Header.Set("Authorization", "Bearer "+d.accessToken)
+
+	d.stateMu.RLock()
+	token := d.accessToken
+	d.stateMu.RUnlock()
+
+	req.Header.Set("Authorization", "Bearer "+token)
 
 	resp, err := d.httpclient.Do(req)
 	if err != nil {
@@ -1031,10 +1108,14 @@ func (d *DingTalkChannel) cacheSessionHook(senderId string, conversationId strin
 	}
 
 	if conversationId != "" {
+		d.stateMu.Lock()
 		d.sessionWebhooks[conversationId] = state
+		d.stateMu.Unlock()
 	}
 	if senderId != "" {
+		d.stateMu.Lock()
 		d.sessionWebhooks[senderId] = state
+		d.stateMu.Unlock()
 	}
 }
 
@@ -1090,8 +1171,8 @@ func readDingTalkText(data map[string]any) string {
 func (d *DingTalkChannel) tryClaimDedup(msgId string) bool {
 	now := time.Now().UTC().UnixMilli()
 
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
 
 	if expMs, ok := d.dedup[msgId]; ok && expMs > now {
 		return false
