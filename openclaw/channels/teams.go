@@ -338,7 +338,7 @@ func (t *TeamsChannel) Send(ctx context.Context, outbound *core.OutboundMessage)
 		if err != nil {
 			return err
 		}
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+token)
 
 		resp, err := t.httpClient.Do(req)
