@@ -447,3 +447,11 @@ func ReadConsoleLine() string {
 	text, _ := reader.ReadString('\n')
 	return strings.TrimRight(text, "\r\n")
 }
+
+func IsHighSurrogate(r rune) bool {
+	return r >= 0xD800 && r <= 0xDBFF
+}
+
+func IsLowSurrogate(r rune) bool {
+	return r >= 0xDC00 && r <= 0xDFFF
+}
