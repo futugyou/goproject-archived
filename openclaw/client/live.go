@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/futugyou/openclaw/core"
-	"github.com/gorilla/websocket"
 )
 
 type OpenClawLiveClient struct {
@@ -88,11 +88,12 @@ func (c *OpenClawLiveClient) Connect(
 		header.Set("Authorization", fmt.Sprintf("Bearer %s", bearerToken))
 	}
 
-	dialer := websocket.Dialer{
-		HandshakeTimeout: 10 * time.Second,
-	}
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 
-	ws, _, err := dialer.DialContext(ctx, wsUri.String(), header)
+	ws, _, err := websocket.Dial(dialCtx, wsUri.String(), &websocket.DialOptions{
+		HTTPHeader: header,
+	})
 	if err != nil {
 		return fmt.Errorf("websocket dial failed: %w", err)
 	}
@@ -102,12 +103,12 @@ func (c *OpenClawLiveClient) Connect(
 	// 发送握手/初始化请求
 	payload, err := json.Marshal(request)
 	if err != nil {
-		ws.Close()
+		ws.Close(websocket.StatusNormalClosure, "closing")
 		return fmt.Errorf("failed to serialize open request: %w", err)
 	}
 
-	if err := ws.WriteMessage(websocket.TextMessage, payload); err != nil {
-		ws.Close()
+	if err := ws.Write(ctx, websocket.MessageText, payload); err != nil {
+		ws.Close(websocket.StatusNormalClosure, "closing")
 		return fmt.Errorf("failed to send open request: %w", err)
 	}
 
@@ -176,13 +177,7 @@ func (c *OpenClawLiveClient) Disconnect(ctx context.Context) error {
 		return nil
 	}
 
-	_ = ws.WriteControl(
-		websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseNormalClosure, "client closing"),
-		time.Now().Add(time.Second),
-	)
-
-	err := ws.Close()
+	err := ws.Close(websocket.StatusNormalClosure, "client closing")
 
 	if rxDone != nil {
 		select {
@@ -219,7 +214,7 @@ func (c *OpenClawLiveClient) sendEnvelope(ctx context.Context, envelope core.Liv
 	// 支持通过 ctx 取消发送
 	done := make(chan error, 1)
 	go func() {
-		done <- ws.WriteMessage(websocket.TextMessage, payload)
+		done <- ws.Write(ctx, websocket.MessageText, payload)
 	}()
 
 	select {
@@ -238,7 +233,7 @@ func (c *OpenClawLiveClient) receiveLoop(ctx context.Context, ws *websocket.Conn
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = ws.Close()
+			_ = ws.Close(websocket.StatusNormalClosure, "context done")
 		case <-stopCtxMonitor:
 			return
 		}
@@ -246,19 +241,19 @@ func (c *OpenClawLiveClient) receiveLoop(ctx context.Context, ws *websocket.Conn
 	defer close(stopCtxMonitor)
 
 	for {
-		msgType, reader, err := ws.NextReader()
+		msgType, reader, err := ws.Reader(ctx)
 		if ctx.Err() != nil {
 			return
 		}
 
 		if err != nil {
-			if c.OnError != nil && !websocket.IsCloseError(err, websocket.CloseNormalClosure) {
+			if c.OnError != nil && websocket.CloseStatus(err) != websocket.StatusNormalClosure {
 				c.OnError(err)
 			}
 			return
 		}
 
-		if msgType != websocket.TextMessage {
+		if msgType != websocket.MessageText {
 			continue
 		}
 

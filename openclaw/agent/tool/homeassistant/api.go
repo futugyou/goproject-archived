@@ -7,8 +7,9 @@ import (
 	"fmt"
 	"net/url"
 
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 	"github.com/futugyou/openclaw/core"
-	"github.com/gorilla/websocket"
 )
 
 type AreaEntry struct {
@@ -152,14 +153,14 @@ func (b *HomeAssistantWsApi) call(ctx context.Context, callType string) (json.Ra
 	if err != nil {
 		return nil, err
 	}
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, url, nil)
+	conn, _, err := websocket.Dial(ctx, url, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer conn.Close(websocket.StatusNormalClosure, "closing")
 
 	var first HAMessage
-	if err := conn.ReadJSON(&first); err != nil {
+	if err := wsjson.Read(ctx, conn, &first); err != nil {
 		return nil, err
 	}
 	if first.Type != "auth_required" {
@@ -171,12 +172,12 @@ func (b *HomeAssistantWsApi) call(ctx context.Context, callType string) (json.Ra
 		"type":         "auth",
 		"access_token": token,
 	}
-	if err := conn.WriteJSON(authReq); err != nil {
+	if err := wsjson.Write(ctx, conn, authReq); err != nil {
 		return nil, err
 	}
 
 	var authReply HAMessage
-	if err := conn.ReadJSON(&authReply); err != nil {
+	if err := wsjson.Read(ctx, conn, &authReply); err != nil {
 		return nil, err
 	}
 	if authReply.Type != "auth_ok" {
@@ -188,13 +189,13 @@ func (b *HomeAssistantWsApi) call(ctx context.Context, callType string) (json.Ra
 		"id":   requestId,
 		"type": callType,
 	}
-	if err := conn.WriteJSON(subReq); err != nil {
+	if err := wsjson.Write(ctx, conn, subReq); err != nil {
 		return nil, err
 	}
 
 	for {
 		var msg HAMessage
-		if err := conn.ReadJSON(&msg); err != nil {
+		if err := wsjson.Read(ctx, conn, &msg); err != nil {
 			return nil, err
 		}
 

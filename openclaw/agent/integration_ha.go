@@ -11,9 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 	"github.com/futugyou/openclaw/core"
 	"github.com/futugyou/openclaw/util"
-	"github.com/gorilla/websocket"
 )
 
 type EventInfo struct {
@@ -194,14 +195,14 @@ func (b *HomeAssistantEventBridge) RunOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, url, nil)
+	conn, _, err := websocket.Dial(ctx, url, nil)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer conn.Close(websocket.StatusNormalClosure, "closing")
 
 	var first HAMessage
-	if err := conn.ReadJSON(&first); err != nil {
+	if err := wsjson.Read(ctx, conn, &first); err != nil {
 		return err
 	}
 	if first.Type != "auth_required" {
@@ -213,12 +214,12 @@ func (b *HomeAssistantEventBridge) RunOnce(ctx context.Context) error {
 		"type":         "auth",
 		"access_token": token,
 	}
-	if err := conn.WriteJSON(authReq); err != nil {
+	if err := wsjson.Write(ctx, conn, authReq); err != nil {
 		return err
 	}
 
 	var authReply HAMessage
-	if err := conn.ReadJSON(&authReply); err != nil {
+	if err := wsjson.Read(ctx, conn, &authReply); err != nil {
 		return err
 	}
 	if authReply.Type != "auth_ok" {
@@ -233,18 +234,18 @@ func (b *HomeAssistantEventBridge) RunOnce(ctx context.Context) error {
 			"type":       "subscribe_events",
 			"event_type": eventType,
 		}
-		if err := conn.WriteJSON(subReq); err != nil {
+		if err := wsjson.Write(ctx, conn, subReq); err != nil {
 			return err
 		}
 
-		if err := b.waitForResult(conn, reqID); err != nil {
+		if err := b.waitForResult(ctx, conn, reqID); err != nil {
 			return fmt.Errorf("subscribe %s failed: %w", eventType, err)
 		}
 	}
 
 	for {
 		var msg HAMessage
-		if err := conn.ReadJSON(&msg); err != nil {
+		if err := wsjson.Read(ctx, conn, &msg); err != nil {
 			return err
 		}
 
@@ -280,10 +281,10 @@ func (b *HomeAssistantEventBridge) buildWebSocketUrl() (string, error) {
 	return u.String(), nil
 }
 
-func (b *HomeAssistantEventBridge) waitForResult(conn *websocket.Conn, targetID int) error {
+func (b *HomeAssistantEventBridge) waitForResult(ctx context.Context, conn *websocket.Conn, targetID int) error {
 	for {
 		var msg HAMessage
-		if err := conn.ReadJSON(&msg); err != nil {
+		if err := wsjson.Read(ctx, conn, &msg); err != nil {
 			return err
 		}
 		if msg.Type == "result" && msg.ID == targetID {

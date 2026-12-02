@@ -16,7 +16,6 @@ require (
 	github.com/futugyou/extensions_ai v0.0.1
 	github.com/go-sql-driver/mysql v1.10.2
 	github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510
-	github.com/gorilla/websocket v1.5.3
 	github.com/hibiken/asynq v0.26.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/jinzhu/copier v0.4.0
