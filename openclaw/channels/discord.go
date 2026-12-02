@@ -210,6 +210,9 @@ func (d *DiscordChannel) SetMessageReceivedHandler(handler core.ChannelMessageHa
 }
 
 func (d *DiscordChannel) Start(pctx context.Context) error {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
+
 	if d.config.RegisterSlashCommands && d.applicationId != "" {
 		d.registerSlashCommands(pctx)
 	}
@@ -217,10 +220,8 @@ func (d *DiscordChannel) Start(pctx context.Context) error {
 	ctx, cancel := context.WithCancel(pctx)
 	done := make(chan struct{})
 
-	d.stateMu.Lock()
 	d.cancelFunc = cancel
 	d.done = done
-	d.stateMu.Unlock()
 
 	go d.runGatewayloop(ctx, done)
 	return nil
@@ -263,7 +264,9 @@ func (d *DiscordChannel) runGatewayloop(ctx context.Context, done chan struct{})
 }
 
 func (d *DiscordChannel) runOnce(ctx context.Context) error {
+	d.stateMu.RLock()
 	wsURL := d.resumeGatewayUrl
+	d.stateMu.RUnlock()
 	if wsURL == "" {
 		wsURL = d.gatewayUrl
 	}
@@ -285,6 +288,13 @@ func (d *DiscordChannel) runOnce(ctx context.Context) error {
 }
 
 func (d *DiscordChannel) processDiscordGatewayMessages(ctx context.Context, ws *websocket.Conn) error {
+	var hbCancel context.CancelFunc
+	defer func() {
+		if hbCancel != nil {
+			hbCancel()
+		}
+	}()
+
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -303,7 +313,7 @@ func (d *DiscordChannel) processDiscordGatewayMessages(ctx context.Context, ws *
 			continue
 		}
 
-		if err := d.handlePayload(ctx, ws, data); err != nil {
+		if err := d.handlePayload(ctx, ws, data, &hbCancel); err != nil {
 			d.logger.Warn("Discord Gateway processing error",
 				"err", err,
 				"payload", string(data),
@@ -362,37 +372,21 @@ type Channel struct {
 	Name *string `json:"name,omitempty"`
 }
 
-func (d *DiscordChannel) handlePayload(ctx context.Context, ws *websocket.Conn, data []byte) error {
+func (d *DiscordChannel) handlePayload(ctx context.Context, ws *websocket.Conn, data []byte, hbCancel *context.CancelFunc) error {
 	var payload GatewayPayload
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return fmt.Errorf("parse gateway payload: %w", err)
 	}
 
 	if payload.S != nil {
+		d.stateMu.Lock()
 		d.lastSequence = *payload.S
+		d.stateMu.Unlock()
 	}
 
 	switch payload.Op {
 	case 10: // Hello
-		var hello HelloData
-		if err := json.Unmarshal(payload.D, &hello); err != nil {
-			return fmt.Errorf("parse hello payload: %w", err)
-		}
-
-		d.stateMu.Lock()
-		if d.cancelHeartbeat != nil {
-			d.cancelHeartbeat()
-		}
-		hbCtx, cancel := context.WithCancel(ctx)
-		d.cancelHeartbeat = cancel
-		d.stateMu.Unlock()
-
-		go d.runHeartbeat(hbCtx, ws, time.Duration(hello.HeartbeatInterval)*time.Millisecond)
-
-		if d.sessionId != "" {
-			return d.sendResume(ctx, ws)
-		}
-		return d.sendIdentify(ctx, ws)
+		return d.handleHello(ctx, ws, payload.D, hbCancel)
 
 	case 0: // Dispatch
 		eventName := ""
@@ -424,6 +418,36 @@ func (d *DiscordChannel) handlePayload(ctx context.Context, ws *websocket.Conn, 
 	}
 
 	return nil
+}
+
+func (d *DiscordChannel) handleHello(ctx context.Context, ws *websocket.Conn, rawData json.RawMessage, hbCancel *context.CancelFunc) error {
+	var hello HelloData
+	if err := json.Unmarshal(rawData, &hello); err != nil {
+		return fmt.Errorf("parse hello payload: %w", err)
+	}
+
+	if hbCancel != nil {
+		if *hbCancel != nil {
+			(*hbCancel)()
+		}
+		var hbCtx context.Context
+		hbCtx, *hbCancel = context.WithCancel(ctx)
+		go d.startHeartbeatLoop(hbCtx, ws, time.Duration(hello.HeartbeatInterval)*time.Millisecond)
+	}
+
+	d.stateMu.RLock()
+	sessionId := d.sessionId
+	d.stateMu.RUnlock()
+	if sessionId != "" {
+		return d.sendResume(ctx, ws)
+	}
+	return d.sendIdentify(ctx, ws)
+}
+
+func (d *DiscordChannel) startHeartbeatLoop(ctx context.Context, ws *websocket.Conn, duration time.Duration) {
+	if err := d.runHeartbeat(ctx, ws, duration); err != nil && !errors.Is(err, context.Canceled) {
+		d.logger.Warn("Discord Gateway heartbeat stopped", "err", err)
+	}
 }
 
 func (d *DiscordChannel) handleDispatch(ctx context.Context, _ *websocket.Conn, eventName string, data json.RawMessage) error {
@@ -489,7 +513,6 @@ func (d *DiscordChannel) handleMessageCreate(ctx context.Context, data MessageCr
 	isDM := data.GuildId == nil
 
 	var sessionId string
-
 	if isThread && data.ChannelId != "" {
 		sessionId = "discord:thread:" + data.ChannelId
 	} else if data.ChannelId != "" {
@@ -540,8 +563,12 @@ func (d *DiscordChannel) sendResume(ctx context.Context, ws *websocket.Conn) err
 }
 
 func (d *DiscordChannel) runHeartbeat(ctx context.Context, ws *websocket.Conn, duration time.Duration) error {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+
+	// Wait for the initial heartbeat interval before sending the first op 1 payload.
 	select {
-	case <-time.After(duration):
+	case <-timer.C:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -558,8 +585,18 @@ func (d *DiscordChannel) runHeartbeat(ctx context.Context, ws *websocket.Conn, d
 		if err := d.sendGatewayPayload(ctx, ws, 1, lastSequence); err != nil {
 			return err
 		}
+
+		// Reset the timer safely after reading from timer.C.
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(duration)
+
 		select {
-		case <-time.After(duration):
+		case <-timer.C:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
