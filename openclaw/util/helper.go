@@ -455,3 +455,19 @@ func IsHighSurrogate(r rune) bool {
 func IsLowSurrogate(r rune) bool {
 	return r >= 0xDC00 && r <= 0xDFFF
 }
+
+func ChunkText(text string, limit int) []string {
+	if limit <= 0 || strings.TrimSpace(text) == "" {
+		return nil
+	}
+
+	runes := []rune(text)
+	chunks := make([]string, 0, (len(runes)+limit-1)/limit)
+
+	for i := 0; i < len(runes); i += limit {
+		end := min(i+limit, len(runes))
+		chunks = append(chunks, string(runes[i:end]))
+	}
+
+	return chunks
+}
