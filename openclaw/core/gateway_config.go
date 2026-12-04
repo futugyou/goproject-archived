@@ -929,19 +929,21 @@ func DefaultTwilioSmsConfig() TwilioSmsConfig {
 
 // TelegramChannelConfig represents the Telegram channel configuration.
 type TelegramChannelConfig struct {
-	Enabled               bool     `json:"enabled"`
-	DmPolicy              string   `json:"dm_policy"`
-	BotToken              string   `json:"bot_token"`
-	BotTokenRef           string   `json:"bot_token_ref"`
-	UpdateMode            string   `json:"update_mode"`
-	WebhookPath           string   `json:"webhook_path"`
-	WebhookPublicBaseUrl  string   `json:"webhook_public_base_url"`
-	AllowedFromUserIds    []string `json:"allowed_from_user_ids"`
-	MaxInboundChars       int      `json:"max_inbound_chars"`
-	MaxRequestBytes       int      `json:"max_request_bytes"`
-	ValidateSignature     bool     `json:"validate_signature"`
-	WebhookSecretToken    string   `json:"webhook_secret_token"`
-	WebhookSecretTokenRef string   `json:"webhook_secret_token_ref"`
+	Enabled                   bool     `json:"enabled"`
+	DmPolicy                  string   `json:"dm_policy"`
+	BotToken                  string   `json:"bot_token"`
+	BotTokenRef               string   `json:"bot_token_ref"`
+	UpdateMode                string   `json:"update_mode"`
+	WebhookPath               string   `json:"webhook_path"`
+	WebhookPublicBaseUrl      string   `json:"webhook_public_base_url"`
+	AllowedFromUserIds        []string `json:"allowed_from_user_ids"`
+	MaxInboundChars           int      `json:"max_inbound_chars"`
+	MaxRequestBytes           int      `json:"max_request_bytes"`
+	ValidateSignature         bool     `json:"validate_signature"`
+	WebhookSecretToken        string   `json:"webhook_secret_token"`
+	WebhookSecretTokenRef     string   `json:"webhook_secret_token_ref"`
+	DropPendingUpdatesOnStart bool     `json:"drop_pending_updates_on_start"`
+	PollingTimeoutSeconds     int      `json:"polling_timeout_seconds"`
 }
 
 func DefaultTelegramChannelConfig() TelegramChannelConfig {

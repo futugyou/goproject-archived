@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -86,15 +87,11 @@ func (t *TelegramChannel) GetMessageReceivedHandler() core.ChannelMessageHandler
 }
 
 func (t *TelegramChannel) SetMessageReceivedHandler(handler core.ChannelMessageHandler) {
-	panic("unimplemented")
-}
-
-func (t *TelegramChannel) Start(ctx context.Context) error {
-	panic("unimplemented")
+	t.onMessageHandler = handler
 }
 
 func (t *TelegramChannel) Close(ctx context.Context) error {
-	panic("unimplemented")
+	return nil
 }
 
 func (t *TelegramChannel) tryParseReplyToMessageId(value string) *int {
@@ -109,72 +106,6 @@ func (t *TelegramChannel) tryParseReplyToMessageId(value string) *int {
 
 	t.logger.Warn(fmt.Sprintf("Telegram ReplyToMessageId '%s' is not numeric and will be ignored.", value))
 	return &messageId
-}
-func (t *TelegramChannel) sendMessage(ctx context.Context, chatId TelegramChatId, text string, replyToMessageId *int) error {
-	payload := TelegramMessagePayload{
-		TelegramChatId:   &chatId,
-		Text:             text,
-		ReplyToMessageId: replyToMessageId,
-	}
-	if err := t.postTelegramAPI(ctx, "sendMessage", payload); err != nil {
-		return err
-	}
-	t.logger.Info(fmt.Sprintf("Sent Telegram message to %s", chatId))
-	return nil
-}
-
-func (t *TelegramChannel) sendMedia(ctx context.Context, chatId TelegramChatId, request *TelegramMediaRequest, caption string, replyToMessageId *int) error {
-	payload := &TelegramMediaPayload{
-		TelegramChatId:   &chatId,
-		Caption:          caption,
-		ReplyToMessageId: replyToMessageId,
-	}
-	request.Apply(payload)
-
-	if err := t.postTelegramAPI(ctx, request.MethodName, payload); err != nil {
-		return err
-	}
-	t.logger.Info(fmt.Sprintf("Sent Telegram %s to %s", request.MediaType, chatId))
-	return nil
-}
-
-func (t *TelegramChannel) postTelegramAPI(ctx context.Context, method string, payload any) error {
-	url := fmt.Sprintf("https://api.telegram.org/bot%s/%s", t.botToken, method)
-
-	content, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(content))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := t.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("telegram API request failed (HTTP %d)", resp.StatusCode)
-	}
-
-	var apiResp struct {
-		Ok          bool   `json:"ok"`
-		ErrorCode   int    `json:"error_code"`
-		Description string `json:"description"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
-		return err
-	}
-	if !apiResp.Ok {
-		return fmt.Errorf("telegram API error (%d): %s", apiResp.ErrorCode, apiResp.Description)
-	}
-
-	return nil
 }
 
 func (t *TelegramChannel) Send(ctx context.Context, outbound *core.OutboundMessage) error {
@@ -225,7 +156,7 @@ func (t *TelegramChannel) Send(ctx context.Context, outbound *core.OutboundMessa
 			if !first {
 				messageId = nil
 			}
-			if err := t.sendMessage(ctx, chatid, string(chunk), messageId); err != nil {
+			if _, err := t.sendMessage(ctx, chatid, string(chunk), messageId); err != nil {
 				return err
 			}
 			deliveredParts++
@@ -255,7 +186,7 @@ func (t *TelegramChannel) Send(ctx context.Context, outbound *core.OutboundMessa
 		if i != 0 {
 			messageId = nil
 		}
-		if err := t.sendMedia(ctx, chatid, &request, cap, messageId); err != nil {
+		if _, err := t.sendMedia(ctx, chatid, &request, cap, messageId); err != nil {
 			return err
 		}
 		deliveredParts++
@@ -263,7 +194,7 @@ func (t *TelegramChannel) Send(ctx context.Context, outbound *core.OutboundMessa
 
 	if caption != "" && !captionSentAsCaption {
 		for _, chunk := range util.ChunkText(caption, t.maxMessageChars) {
-			if err := t.sendMessage(ctx, chatid, chunk, nil); err != nil {
+			if _, err := t.sendMessage(ctx, chatid, chunk, nil); err != nil {
 				return err
 			}
 			deliveredParts++
@@ -274,11 +205,146 @@ func (t *TelegramChannel) Send(ctx context.Context, outbound *core.OutboundMessa
 	if captionSentAsCaption && caption != "" && len(caption) > t.maxCaptionChars {
 		var rest = caption[(t.maxCaptionChars - 1):]
 		for _, chunk := range util.ChunkText(rest, t.maxMessageChars) {
-			if err := t.sendMessage(ctx, chatid, chunk, nil); err != nil {
+			if _, err := t.sendMessage(ctx, chatid, chunk, nil); err != nil {
 				return err
 			}
 			deliveredParts++
 		}
 	}
 	return nil
+}
+
+func (t *TelegramChannel) Start(ctx context.Context) error {
+	if !t.config.UsesLongPolling() {
+		return nil
+	}
+
+	if t.updateProcessor == nil {
+		return errors.New("Telegram long polling requires a non-nil update processor.")
+	}
+
+	if _, err := t.deleteWebhook(ctx); err != nil {
+		return fmt.Errorf("failed to delete Telegram webhook: %w", err)
+	}
+
+	t.logger.Info("Telegram long polling started.")
+
+	response, err := t.getUpdates(ctx, 0)
+	if err != nil {
+		return err
+	}
+
+	if values, ok := response.Result.([]any); ok {
+		for _, value := range values {
+			if update, ok := value.(string); ok {
+				if err := t.updateProcessor(ctx, update, t.enqueueInbound); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func (t *TelegramChannel) enqueueInbound(ctx context.Context, message *core.InboundMessage) error {
+	if t.onMessageHandler == nil {
+		return nil
+	}
+	return t.onMessageHandler(ctx, message)
+}
+
+type telegramAPIResponse struct {
+	Ok          bool   `json:"ok"`
+	ErrorCode   int    `json:"error_code"`
+	Description string `json:"description"`
+	UpdateId    int64  `json:"update_id"`
+	Result      any    `json:"result"`
+}
+
+func (t *TelegramChannel) doTelegramRequest(ctx context.Context, method, rawQuery string, payload any) (telegramAPIResponse, error) {
+	var apiResp telegramAPIResponse
+
+	endpoint := fmt.Sprintf("https://api.telegram.org/bot%s/%s", t.botToken, method)
+	if rawQuery != "" {
+		endpoint += "?" + rawQuery
+	}
+
+	var bodyReader io.Reader
+	if payload != nil {
+		content, err := json.Marshal(payload)
+		if err != nil {
+			return apiResp, err
+		}
+		bodyReader = bytes.NewReader(content)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bodyReader)
+	if err != nil {
+		return apiResp, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := t.httpClient.Do(req)
+	if err != nil {
+		return apiResp, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return apiResp, fmt.Errorf("telegram API request failed (HTTP %d)", resp.StatusCode)
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+		return apiResp, err
+	}
+	if !apiResp.Ok {
+		return apiResp, fmt.Errorf("telegram API error (%d): %s", apiResp.ErrorCode, apiResp.Description)
+	}
+
+	return apiResp, nil
+}
+
+func (t *TelegramChannel) getUpdates(ctx context.Context, offset int64) (telegramAPIResponse, error) {
+	query := fmt.Sprintf(
+		"offset=%d&limit=100&timeout=%d&allowed_updates=%%5B%%22message%%22%%2C%%22channel_post%%22%%2C%%22edited_message%%22%%2C%%22edited_channel_post%%22%%5D",
+		offset,
+		t.config.PollingTimeoutSeconds,
+	)
+	return t.doTelegramRequest(ctx, "getUpdates", query, nil)
+}
+
+func (t *TelegramChannel) deleteWebhook(ctx context.Context) (telegramAPIResponse, error) {
+	query := fmt.Sprintf("drop_pending_updates=%t", t.config.DropPendingUpdatesOnStart)
+	return t.doTelegramRequest(ctx, "deleteWebhook", query, nil)
+}
+
+func (t *TelegramChannel) sendMessage(ctx context.Context, chatId TelegramChatId, text string, replyToMessageId *int) (telegramAPIResponse, error) {
+	payload := TelegramMessagePayload{
+		TelegramChatId:   &chatId,
+		Text:             text,
+		ReplyToMessageId: replyToMessageId,
+	}
+	resp, err := t.doTelegramRequest(ctx, "sendMessage", "", payload)
+	if err != nil {
+		return resp, err
+	}
+	t.logger.Info(fmt.Sprintf("Sent Telegram message to %s", chatId))
+	return resp, nil
+}
+
+func (t *TelegramChannel) sendMedia(ctx context.Context, chatId TelegramChatId, request *TelegramMediaRequest, caption string, replyToMessageId *int) (telegramAPIResponse, error) {
+	payload := &TelegramMediaPayload{
+		TelegramChatId:   &chatId,
+		Caption:          caption,
+		ReplyToMessageId: replyToMessageId,
+	}
+	request.Apply(payload)
+
+	resp, err := t.doTelegramRequest(ctx, request.MethodName, "", payload)
+	if err != nil {
+		return resp, err
+	}
+	t.logger.Info(fmt.Sprintf("Sent Telegram %s to %s", request.MediaType, chatId))
+	return resp, nil
 }
