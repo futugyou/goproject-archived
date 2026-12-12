@@ -476,3 +476,129 @@ func ProviderProtocolDisplayLabel(protocol ProviderProtocol) string {
 		return string(protocol)
 	}
 }
+
+type AgentProfile struct {
+	Enabled           bool // true;
+	Command           string
+	Model             string
+	Effort            string
+	Fast              *bool
+	Permission        string
+	Surface           *AgentSurface
+	PromptSuggestions *bool
+	DefaultAccountId  string
+	DefaultBackend    string
+	ExtraArgs         []string
+	Env               map[string]string
+	Features          map[string]string
+}
+
+type AgentLaunchOptions struct {
+	Model                 string
+	Effort                string
+	ModelPinned           bool
+	EffortPinned          bool
+	BackendPinned         bool
+	Fast                  *bool
+	Permission            string
+	AccountId             string
+	BackendRef            string
+	Surface               *AgentSurface
+	Prompt                string `json:"-"`
+	DraftText             string `json:"-"`
+	DraftSourceItemId     string `json:"-"`
+	CollabThreadId        string `json:"-"`
+	CollabTaskId          string `json:"-"`
+	CollabDeliveryId      string `json:"-"`
+	Resume                bool   `json:"-"`
+	SessionId             string
+	Env                   map[string]string
+	TunnelProvider        *RemoteTunnelProviderSpec `json:"-"`
+	TunnelLoopbackBaseUrl string                    `json:"-"`
+}
+
+type AgentInstallation struct {
+	AgentId           string
+	Path              string
+	Version           string
+	RealPath          string
+	FileLength        int64
+	LastWriteUtcTicks int64
+}
+
+type AgentScanResult struct {
+	ScannedAt     time.Time
+	Installations []AgentInstallation
+}
+
+type AgentCommand struct {
+	Executable                string
+	Arguments                 []string
+	Environment               map[string]string
+	UnsetEnvironment          []string
+	ForceEnvironment          []string
+	ForceEnvironmentValues    map[string]string
+	DefaultAccountEnvironment string
+	DefaultAccountDirectory   string
+}
+
+type ModelProviderRecord struct {
+	Id                   string
+	Name                 string
+	ModelVendor          string
+	Protocol             ProviderProtocol // ProviderProtocolAnthropic;
+	BaseUrl              string
+	AuthEnvPreference    string
+	Headers              map[string]string
+	Enabled              bool // true;
+	IsolateConfigDir     bool // true;
+	AllowRemoteTunnel    bool // true;
+	EnableAutoModeServer bool
+	ExternalId           string
+	Source               string
+	Models               []ManagedModelSpec
+	CreatedAt            time.Time
+	ModelsSyncedAt       *time.Time
+}
+
+type ManagedModelSpec struct {
+	Id               string
+	DisplayName      string
+	Enabled          bool          // true;
+	Tier             ModelSlotTier //ModelSlotTierNone;
+	SupportedEfforts []string
+	ContextWindow    int
+}
+
+func (m *ManagedModelSpec) EffectiveLabel() string {
+	if m.DisplayName == "" {
+		return m.Id
+	}
+
+	return m.DisplayName
+}
+
+type PinnedLaunchPreset struct {
+	Id          string
+	AgentId     string
+	BackendRef  string
+	ModelId     string
+	Effort      string
+	CustomLabel string
+}
+
+type ProvidersDocument struct {
+	Version       int //1;
+	Providers     []ModelProviderRecord
+	PinnedPresets []PinnedLaunchPreset
+}
+
+type RemoteTunnelProviderSpec struct {
+	GrantToken           string
+	DisplayName          string
+	Protocol             ProviderProtocol // ProviderProtocolAnthropic;
+	AuthEnvPreference    string
+	IsolateConfigDir     bool // true;
+	EnableAutoModeServer bool
+	Models               []ManagedModelSpec
+}
