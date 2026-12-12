@@ -210,6 +210,30 @@ type AgentOption struct {
 	Args      []string
 }
 
+func (a *AgentOption) LabelFor(language string) string {
+	result := pickLocalizedText(a.Localized, language, func(t LocalizedText) string {
+		return t.Label
+	})
+
+	if result != "" {
+		return result
+	}
+
+	return a.DisplayLabel()
+}
+
+func (a *AgentOption) NoteFor(language string) string {
+	result := pickLocalizedText(a.Localized, language, func(t LocalizedText) string {
+		return t.Note
+	})
+
+	if result != "" {
+		return result
+	}
+
+	return a.Note
+}
+
 func (a *AgentOption) DisplayLabel() string {
 	if a.Id != "" {
 		return a.Id
@@ -240,6 +264,18 @@ type EffortCapability struct {
 	Localized  map[string]LocalizedText
 }
 
+func (a *EffortCapability) LabelFor(language string) string {
+	result := pickLocalizedText(a.Localized, language, func(t LocalizedText) string {
+		return t.Label
+	})
+
+	if result != "" {
+		return result
+	}
+
+	return a.Label
+}
+
 type FastCapability struct {
 	Args       []string
 	ModelParam string
@@ -256,6 +292,18 @@ type PermissionModeSpec struct {
 	Danger    bool
 	Label     string
 	Localized map[string]LocalizedText
+}
+
+func (a *PermissionModeSpec) LabelFor(language string) string {
+	result := pickLocalizedText(a.Localized, language, func(t LocalizedText) string {
+		return t.Label
+	})
+
+	if result != "" {
+		return result
+	}
+
+	return a.Label
 }
 
 const PermissionModesDefault string = "default"
@@ -299,6 +347,33 @@ type KnownEnvVar struct {
 	Localized   map[string]LocalizedText
 }
 
+func (a *KnownEnvVar) TitleFor(language string) string {
+	result := pickLocalizedText(a.Localized, language, func(t LocalizedText) string {
+		return t.Label
+	})
+
+	if result != "" {
+		return result
+	}
+
+	if a.Label == "" {
+		return a.Name
+	}
+	return a.Label
+}
+
+func (a *KnownEnvVar) DescriptionFor(language string) string {
+	result := pickLocalizedText(a.Localized, language, func(t LocalizedText) string {
+		return t.Description
+	})
+
+	if result != "" {
+		return result
+	}
+
+	return a.Description
+}
+
 type AgentFeature struct {
 	Id          string
 	Type        string //"string";
@@ -310,6 +385,50 @@ type AgentFeature struct {
 	EnvValue    string
 	Options     []AgentOption
 	Localized   map[string]LocalizedText
+}
+
+func pickLocalizedText(localized map[string]LocalizedText, language string, member func(LocalizedText) string) string {
+	text := LocalizedTextResolve(localized, language)
+	if text == nil {
+		return ""
+	}
+	return member(*text)
+}
+
+func (a *AgentFeature) LabelFor(language string) string {
+	result := pickLocalizedText(a.Localized, language, func(t LocalizedText) string {
+		return t.Label
+	})
+
+	if result != "" {
+		return result
+	}
+
+	return a.Label
+}
+
+func (a *AgentFeature) DescriptionFor(language string) string {
+	result := pickLocalizedText(a.Localized, language, func(t LocalizedText) string {
+		return t.Description
+	})
+
+	if result != "" {
+		return result
+	}
+
+	return a.Description
+}
+
+func (a *AgentFeature) PlaceholderFor(language string) string {
+	result := pickLocalizedText(a.Localized, language, func(t LocalizedText) string {
+		return t.Placeholder
+	})
+
+	if result != "" {
+		return result
+	}
+
+	return a.Placeholder
 }
 
 type LocalizedText struct {
@@ -854,4 +973,69 @@ func CollabPerspectiveResolve(input CollabPerspectiveInput) CollabPresentation {
 	}
 
 	return result
+}
+
+func LocalizedTextResolve(localized map[string]LocalizedText, language string) *LocalizedText {
+	var prefixfunc = func(tag string) string {
+		var i = strings.IndexAny(tag, "-_")
+		if i < 0 {
+			return tag
+		}
+		return tag[:i]
+	}
+
+	if len(localized) == 0 || language == "" {
+		return nil
+	}
+	for k, v := range localized {
+		if strings.EqualFold(k, language) {
+			return &v
+		}
+	}
+
+	prefix := prefixfunc(language)
+	for k, v := range localized {
+		if strings.EqualFold(k, prefix) {
+			return &v
+		}
+	}
+	for k, v := range localized {
+		if strings.EqualFold(prefixfunc(k), prefix) {
+			return &v
+		}
+	}
+
+	return nil
+}
+
+type ProviderImportConflictAction string
+
+var ProviderImportConflictActionCreateNew ProviderImportConflictAction = "CreateNew"
+var ProviderImportConflictActionUpdateExisting ProviderImportConflictAction = "UpdateExisting"
+
+type ProviderImportPayload struct {
+	Version              int // 1;
+	Source               string
+	HomepageUrl          string
+	IsAutoProtocolFanOut bool
+	Items                []ProviderImportItem
+}
+
+type ProviderImportItem struct {
+	ExternalId           string
+	Name                 string
+	Protocol             ProviderProtocol // ProviderProtocolAnthropic;
+	BaseUrl              string
+	ApiKey               string
+	AuthEnvPreference    string
+	Headers              map[string]string
+	IsolateConfigDir     bool // true;
+	AllowRemoteTunnel    bool // true;
+	EnableAutoModeServer bool
+	PresetId             string
+	SelectedByDefault    bool // true;
+	IsInsecureHttp       bool
+	TargetHost           string
+	Models               []ManagedModelSpec
+	PinAgents            []string
 }
