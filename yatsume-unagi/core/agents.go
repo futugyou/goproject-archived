@@ -1,6 +1,10 @@
 package core
 
-import "time"
+import (
+	"encoding/json"
+	"slices"
+	"time"
+)
 
 type AccountMode string
 
@@ -119,4 +123,356 @@ type AcpMcpServerConfig struct {
 	Url       string
 	Headers   map[string]string
 	Enabled   bool // true;
+}
+
+type AgentCliMcpCapability struct {
+	Mode        string
+	MinVersion  string
+	Note        string
+	ApproveArgs []string
+}
+
+const AgentCliMcpModesClaudeConfig string = "claudeConfig"
+const AgentCliMcpModesCodexConfig string = "codexConfig"
+const AgentCliMcpModesCursorPlugin string = "cursorPlugin"
+const AgentCliMcpModesUnsupported string = "unsupported"
+
+func IsAgentCliMcpModesSupported(mode string) bool {
+	return mode == AgentCliMcpModesClaudeConfig || mode == AgentCliMcpModesCodexConfig || mode == AgentCliMcpModesCursorPlugin
+}
+
+type AgentDefinition struct {
+	Schema                int //1;
+	Id                    string
+	Name                  string
+	Icon                  string
+	Homepage              string
+	Verified              bool
+	Detect                AgentDetect
+	Capabilities          AgentCapabilities
+	Signals               *AgentSignals
+	Accounts              *AgentAccountsCapability
+	ProviderSupport       *AgentProviderCapability
+	ModelVendor           string
+	Acp                   *AgentAcpDefinition
+	CliMcp                *AgentCliMcpCapability
+	Probes                map[string]AgentProbe
+	IsCustom              bool   `json:"-"`
+	HasMalformedDetection bool   `json:"-"`
+	Origin                string `json:"-"`
+	OriginName            string `json:"-"`
+}
+
+func (a *AgentDefinition) SupportsAcp() bool {
+	return a.Acp != nil
+}
+
+func (a *AgentDefinition) SupportsManagedProviders() bool {
+	return a.ProviderSupport != nil && len(a.ProviderSupport.Protocols) > 0
+}
+
+type AgentDetect struct {
+	Executables  []string
+	VersionArgs  []string // ["--version"];
+	VersionRegex string
+	Fingerprint  string
+	ExtraDirs    []string
+	ProbeEnv     map[string]string
+	InstallHints []AgentInstallHint
+}
+
+type AgentInstallHint struct {
+	Kind    string
+	Command string
+}
+
+type AgentCapabilities struct {
+	BaseArgs       []string
+	BaseEnv        map[string]string
+	Model          *ModelCapability
+	Effort         *EffortCapability
+	Fast           *FastCapability
+	Permission     *PermissionCapability
+	Prompt         *PromptCapability
+	Resume         *ResumeCapability
+	AdditionalDirs *AdditionalDirsCapability
+	ExtraArgs      bool // true;
+	Env            *EnvCapability
+	Features       []AgentFeature
+}
+
+type AgentOption struct {
+	Id        string
+	Label     string
+	Note      string
+	Localized map[string]LocalizedText
+	Args      []string
+}
+
+func (a *AgentOption) DisplayLabel() string {
+	if a.Id != "" {
+		return a.Id
+	}
+
+	return a.Label
+}
+
+type ModelCapability struct {
+	Args        []string
+	AllowCustom bool // true;
+	Options     []AgentOption
+	Discover    *ModelDiscoverySpec
+}
+
+type ModelDiscoverySpec struct {
+	Kind   string // "command";
+	Args   []string
+	Parser string // "lines";
+}
+
+type EffortCapability struct {
+	Label      string
+	Args       []string
+	ModelParam string
+	Options    []AgentOption
+	PerModel   map[string][]string
+	Localized  map[string]LocalizedText
+}
+
+type FastCapability struct {
+	Args       []string
+	ModelParam string
+}
+
+type PermissionCapability struct {
+	Default string // PermissionModesDefault;
+	Modes   map[string]PermissionModeSpec
+}
+
+type PermissionModeSpec struct {
+	Args      []string
+	Env       map[string]string
+	Danger    bool
+	Label     string
+	Localized map[string]LocalizedText
+}
+
+const PermissionModesDefault string = "default"
+const PermissionModesAcceptEdits string = "acceptEdits"
+const PermissionModesPlan string = "plan"
+const PermissionModesAuto string = "auto"
+const PermissionModesDontAsk string = "dontAsk"
+const PermissionModesFull string = "full"
+
+func AllPermissionModes() []string {
+	return []string{PermissionModesDefault, PermissionModesAcceptEdits, PermissionModesPlan, PermissionModesAuto, PermissionModesDontAsk, PermissionModesFull}
+}
+
+type PromptCapability struct {
+	Mode      string //"positional";
+	Args      []string
+	Separator bool
+}
+
+type ResumeCapability struct {
+	ContinueLatest []string
+	ById           []string
+}
+
+type AdditionalDirsCapability struct {
+	Mode     string //"repeat";
+	Args     []string
+	MaxCount int
+}
+
+type EnvCapability struct {
+	Known       []KnownEnvVar
+	AllowCustom bool // true;
+}
+
+type KnownEnvVar struct {
+	Name        string
+	Label       string
+	Description string
+	Secret      bool
+	Localized   map[string]LocalizedText
+}
+
+type AgentFeature struct {
+	Id          string
+	Type        string //"string";
+	Label       string
+	Description string
+	Placeholder string
+	Args        []string
+	Env         string
+	EnvValue    string
+	Options     []AgentOption
+	Localized   map[string]LocalizedText
+}
+
+type LocalizedText struct {
+	Label       string
+	Description string
+	Placeholder string
+	Note        string
+}
+
+type AgentSignals struct {
+	MinVersion      string
+	Dialect         string
+	Account         *SignalAccountSpec
+	Attach          []SignalAttachSpec
+	Channels        map[string]SignalChannelSpec
+	Status          *SignalStatusSpec
+	CredentialFiles []string
+}
+
+type SignalAccountSpec struct {
+	Env     string
+	Default string
+}
+
+type SignalAttachSpec struct {
+	Args     []string
+	Env      map[string]string
+	Verified bool
+	Note     string
+}
+
+type SignalChannelSpec struct {
+	Via              string // SignalViaHook;
+	Event            string
+	Matcher          string
+	ChainUserCommand bool
+	RefreshInterval  int
+}
+
+const SignalViaStatusLine string = "statusLine"
+const SignalViaHook string = "hook"
+const SignalViaNotify string = "notify"
+const SignalViaPlugin string = "plugin"
+
+type SignalStatusSpec struct {
+	Working []string
+	Waiting []string
+	Done    []string
+	Error   []string
+}
+
+type AgentProbe struct {
+	Kind           string // ProbeKindsCommand;
+	Framing        string
+	Args           []string
+	Requests       []ProbeRpcRequest
+	Parse          string //"json";
+	Select         []string
+	TimeoutMs      int // 10_000;
+	MinIntervalSec int
+	ExclusivePer   string
+}
+
+type ProbeRpcRequest struct {
+	Method string
+	Params json.RawMessage
+	Result bool
+}
+
+const ProbeKindsCommand string = "command"
+const ProbeKindsJsonRpcStdio string = "jsonRpcStdio"
+const ProbeKindsCursorUsagestring = "cursorUsage"
+
+const ProbeFramingsLine string = "line"
+const ProbeFramingsContentLength string = "contentLength"
+
+type ProviderProtocol string
+
+var ProviderProtocolAnthropic ProviderProtocol = "Anthropic"
+var ProviderProtocolOpenAIResponses ProviderProtocol = "OpenAIResponses"
+var ProviderProtocolOpenAIChat ProviderProtocol = "OpenAIChat"
+var ProviderProtocolGemini ProviderProtocol = "Gemini"
+var ProviderProtocolGeminiOfficialKey ProviderProtocol = "GeminiOfficialKey"
+
+type ModelSlotTier string
+
+var ModelSlotTierNone ModelSlotTier = "None"
+var ModelSlotTierFlagship ModelSlotTier = "Flagship"
+var ModelSlotTierBalanced ModelSlotTier = "Balanced"
+var ModelSlotTierFast ModelSlotTier = "Fast"
+
+type AgentProviderCapability struct {
+	Protocols                  []string
+	Strategy                   string // ProviderMaterializeStrategiesEnv;
+	BaseUrlEnv                 string
+	ApiKeyEnv                  string
+	AltApiKeyEnv               string
+	ModelEnv                   string
+	TierModelEnvs              map[string]string
+	IsolateConfigDirEnv        string
+	ModelPrefix                string
+	ProtocolModelPrefixes      map[string]string
+	ProtocolBaseUrlEnvs        map[string]string
+	ProtocolApiKeyEnvs         map[string]string
+	ProtocolExtraEnv           map[string]map[string]string
+	UnsetEnv                   []string
+	ExtraArgs                  []string
+	ApplyModelPrefixToModelEnv bool
+}
+
+func (a *AgentProviderCapability) SupportsProtocol(protocol ProviderProtocol) bool {
+	token := ProviderProtocolToConfigName(protocol)
+	return slices.Contains(a.Protocols, token)
+}
+
+const ProviderMaterializeStrategiesEnv string = "env"
+const ProviderMaterializeStrategiesCodexHomeOverlay string = "codexHomeOverlay"
+const ProviderMaterializeStrategiesOpenCodeConfigOverlay string = "opencodeConfigOverlay"
+const ProviderMaterializeStrategiesKimiHomeOverlay string = "kimiHomeOverlay"
+const ProviderMaterializeStrategiesPiAgentDirOverlay string = "piAgentDirOverlay"
+const ProviderMaterializeStrategiesVibeHomeOverlay string = "vibeHomeOverlay"
+const ProviderMaterializeStrategiesCrushConfigOverlay string = "crushConfigOverlay"
+const ProviderMaterializeStrategiesGrokHomeOverlay string = "grokHomeOverlay"
+const ProviderMaterializeStrategiesNanocoderEnvOverlay string = "nanocoderEnvOverlay"
+const ProviderMaterializeStrategiesContinueConfigOverlay string = "continueConfigOverlay"
+const ProviderMaterializeStrategiesVtCodeConfigOverlay string = "vtcodeConfigOverlay"
+const ProviderMaterializeStrategiesMinimaxDataDirOverlay string = "minimaxDataDirOverlay"
+
+const ProviderProtocolNameAnthropic string = "anthropic"
+const ProviderProtocolNameOpenAIResponses string = "openaiResponses"
+const ProviderProtocolNameOpenAIChat string = "openaiChat"
+const ProviderProtocolNameGemini string = "gemini"
+const ProviderProtocolNameGeminiOfficialKey string = "geminiOfficialKey"
+
+func ProviderProtocolToConfigName(protocol ProviderProtocol) string {
+	switch protocol {
+	case ProviderProtocolAnthropic:
+		return ProviderProtocolNameAnthropic
+	case ProviderProtocolOpenAIResponses:
+		return ProviderProtocolNameOpenAIResponses
+	case ProviderProtocolOpenAIChat:
+		return ProviderProtocolNameOpenAIChat
+	case ProviderProtocolGemini:
+		return ProviderProtocolNameGemini
+	case ProviderProtocolGeminiOfficialKey:
+		return ProviderProtocolNameGeminiOfficialKey
+	default:
+		return ProviderProtocolNameAnthropic
+	}
+}
+
+func ProviderProtocolDisplayLabel(protocol ProviderProtocol) string {
+	switch protocol {
+	case ProviderProtocolAnthropic:
+		return "Anthropic"
+	case ProviderProtocolOpenAIResponses:
+		return "OpenAI Responses"
+	case ProviderProtocolOpenAIChat:
+		return "OpenAI Chat"
+	case ProviderProtocolGemini:
+		return "Gemini"
+	case ProviderProtocolGeminiOfficialKey:
+		return "Gemini Official Key"
+	default:
+		return string(protocol)
+	}
 }
