@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -601,4 +602,256 @@ type RemoteTunnelProviderSpec struct {
 	IsolateConfigDir     bool // true;
 	EnableAutoModeServer bool
 	Models               []ManagedModelSpec
+}
+
+const AgentBackendRefAccountPrefix string = "account:"
+const AgentBackendRefProviderPrefix string = "provider:"
+const AgentBackendRefTunnelPrefix string = "tunnel:"
+
+func AgentBackendRefAccount(accountId string) string {
+	return AgentBackendRefAccountPrefix + accountId
+}
+func AgentBackendRefProvider(providerId string) string {
+	return AgentBackendRefProviderPrefix + providerId
+}
+func AgentBackendRefTunnel(providerId string) string {
+	return AgentBackendRefTunnelPrefix + providerId
+}
+
+func AgentBackendRefTryParseAccount(value string) (bool, string) {
+	return agentBackendRefTryStripPrefix(value, AgentBackendRefAccountPrefix)
+}
+func AgentBackendRefTryParseProvider(value string) (bool, string) {
+	return agentBackendRefTryStripPrefix(value, AgentBackendRefProviderPrefix)
+}
+func AgentBackendRefTryParseTunnel(value string) (bool, string) {
+	return agentBackendRefTryStripPrefix(value, AgentBackendRefTunnelPrefix)
+}
+
+func agentBackendRefTryStripPrefix(value, prefix string) (bool, string) {
+	if value != "" && strings.HasPrefix(value, prefix) {
+		var rest = strings.TrimSpace(value[len(prefix):])
+		if len(rest) > 0 {
+			return true, rest
+		}
+	}
+	return false, ""
+}
+
+type CollabIsolationMode string
+
+var CollabIsolationModeShared CollabIsolationMode = "Shared"
+var CollabIsolationModeWorktree CollabIsolationMode = "Worktree"
+var CollabIsolationModeReadOnly CollabIsolationMode = "ReadOnly"
+
+type CollabDeviceOptions struct {
+	Mentionable bool
+}
+
+const CollabSettingsDefaultMaxNegotiationHops int = 6
+const CollabSettingsMinNegotiationHops int = 2
+const CollabSettingsMaxAllowedNegotiationHops int = 24
+const CollabSettingsDefaultMaxDelegationDepth int = 2
+
+type CollabSettings struct {
+	Enabled                   bool                // true;
+	DefaultIsolation          CollabIsolationMode // CollabIsolationModeShared;
+	MaxNegotiationHops        int                 // CollabSettingsDefaultMaxNegotiationHops;
+	MaxDelegationDepth        int                 // CollabSettingsDefaultMaxDelegationDepth;
+	AutoWakeupCaller          bool                // true;
+	EnableTerminalBridge      bool                // true;
+	AllowRemoteHosts          bool                // true;
+	DefaultRemotePermission   string              // PermissionModesFull;
+	AllowRemoteFullAccess     bool                // true;
+	AutoFetchDeviceWorkspaces bool                // true;
+	Devices                   map[string]CollabDeviceOptions
+}
+
+func (c *CollabSettings) IsDeviceMentionable(hostId string) bool {
+	if options, ok := c.Devices[hostId]; ok && options.Mentionable {
+		return true
+	}
+	return false
+}
+
+const CollabMentionKindSession string = "session"
+const CollabMentionKindAgent string = "agent"
+const CollabMentionKindDeviceAgent string = "device-agent"
+
+func CollabMentionKindIsCollab(kind string) bool {
+	return kind == CollabMentionKindSession || kind == CollabMentionKindAgent || kind == CollabMentionKindDeviceAgent
+}
+
+func CollabMentionKindIsAgentLike(kind string) bool {
+	return kind == CollabMentionKindAgent || kind == CollabMentionKindDeviceAgent
+}
+
+func CollabMentionKindDeviceAgentTarget(hostId, agentId string) string {
+	return hostId + "/" + agentId
+}
+
+func CollabMentionKindTryParseDeviceAgent(target string) (ok bool, hostId, agentId string) {
+	slash := strings.LastIndex(target, "/")
+	if slash <= 0 || slash == len(target) {
+		return
+	}
+	hostId = target[:slash]
+	agentId = target[(slash + 1):]
+	ok = true
+	return
+}
+
+type CollabOriginKind string
+
+var CollabOriginKindNone CollabOriginKind = "None"
+var CollabOriginKindSameProjectParent CollabOriginKind = "SameProjectParent"
+var CollabOriginKindLocalParentElsewhere CollabOriginKind = "LocalParentElsewhere"
+var CollabOriginKindOtherDevice CollabOriginKind = "OtherDevice"
+
+type DeviceParent struct {
+	Title       string
+	SameProject bool
+	Host        string
+}
+
+type CollabOrigin struct {
+	Kind    CollabOriginKind
+	Device  string
+	Session string
+}
+
+func CollabOriginIsSameDevice(candidateId, candidateName, viewingDeviceId, viewingDeviceName string) bool {
+	if candidateId != "" && viewingDeviceId != "" {
+		return strings.EqualFold(strings.TrimSpace(candidateId), strings.TrimSpace(viewingDeviceId))
+	}
+	if candidateName != "" && viewingDeviceName != "" {
+		return strings.EqualFold(strings.TrimSpace(candidateName), strings.TrimSpace(viewingDeviceName))
+	}
+	return false
+}
+
+func CollabOriginDescribe(
+	parent *DeviceParent,
+	originDevice,
+	originSession,
+	originDeviceId,
+	viewingDeviceId,
+	viewingDeviceName string) *CollabOrigin {
+	if parent != nil {
+		kind := CollabOriginKindSameProjectParent
+		if !parent.SameProject {
+			kind = CollabOriginKindLocalParentElsewhere
+		}
+		if len(parent.Host) > 0 {
+			if CollabOriginIsSameDevice(originDeviceId, parent.Host, viewingDeviceId, viewingDeviceName) {
+				return &CollabOrigin{Kind: kind, Session: parent.Title}
+			}
+			return &CollabOrigin{Kind: CollabOriginKindOtherDevice, Device: parent.Host, Session: parent.Title}
+		}
+		return &CollabOrigin{Kind: kind, Session: parent.Title}
+	}
+
+	if originDevice == "" {
+		return nil
+	}
+
+	if CollabOriginIsSameDevice(originDeviceId, originDevice, viewingDeviceId, viewingDeviceName) {
+		return nil
+	}
+	return &CollabOrigin{Kind: CollabOriginKindOtherDevice, Device: originDevice, Session: originSession}
+}
+
+type ExecutionDeviceKind string
+
+var ExecutionDeviceKindLocal ExecutionDeviceKind = "Local"
+var ExecutionDeviceKindDesktop ExecutionDeviceKind = "Desktop"
+var ExecutionDeviceKindCloud ExecutionDeviceKind = "Cloud"
+var ExecutionDeviceKindSsh ExecutionDeviceKind = "Ssh"
+
+type CollabPresentation struct {
+	ShowExecutionDevice bool
+	ExecutionHostId     string
+	ExecutionHostName   string
+	ExecutionKind       ExecutionDeviceKind
+	ShowOrigin          bool
+	Origin              CollabOrigin
+	ShowIsolationBadge  bool
+	IsolationBadge      string
+	ShortBranchLabel    string
+	HasMetaLine         bool
+}
+
+type CollabPerspectiveInput struct {
+	ViewingDeviceId     string
+	ViewingDeviceName   string
+	ExecutionHostId     string
+	ExecutionHostName   string
+	ExecutionKind       ExecutionDeviceKind
+	Parent              *DeviceParent
+	OriginDeviceId      string
+	OriginDeviceName    string
+	OriginSession       string
+	Isolation           string
+	WorkspaceBranch     string
+	InsideWorktreeGroup bool
+	IsNestedUnderParent bool
+}
+
+func CollabPerspectiveResolve(input CollabPerspectiveInput) CollabPresentation {
+	showExecution := input.ExecutionKind != ExecutionDeviceKindLocal && input.ExecutionHostName != "" && !CollabOriginIsSameDevice(input.ExecutionHostId, input.ExecutionHostName, input.ViewingDeviceId, input.ViewingDeviceName)
+
+	origin := CollabOriginDescribe(
+		input.Parent,
+		input.OriginDeviceName,
+		input.OriginSession,
+		input.OriginDeviceId,
+		input.ViewingDeviceId,
+		input.ViewingDeviceName)
+
+	kind := CollabOriginKindNone
+	if origin != nil {
+		kind = origin.Kind
+	}
+	showOrigin := false
+	if kind == CollabOriginKindLocalParentElsewhere {
+		showOrigin = !input.IsNestedUnderParent
+	} else if kind == CollabOriginKindOtherDevice {
+		showOrigin = true
+	}
+
+	shortBranch := FormatShortBranchName(input.WorkspaceBranch)
+
+	isolationBadge := ""
+	if input.Isolation == "worktree" && !input.InsideWorktreeGroup && shortBranch == "" {
+		isolationBadge = "wt"
+	} else if input.Isolation == "read_only" {
+		isolationBadge = "ro"
+	}
+
+	showBranchInRow := !input.InsideWorktreeGroup && shortBranch != ""
+	hasMetaLine := showExecution || showOrigin || showBranchInRow
+
+	result := CollabPresentation{
+		ShowExecutionDevice: showExecution,
+		ExecutionKind:       ExecutionDeviceKindLocal,
+		ShowOrigin:          showOrigin,
+		ShowIsolationBadge:  isolationBadge != "",
+		IsolationBadge:      isolationBadge,
+		HasMetaLine:         hasMetaLine,
+	}
+	if showOrigin {
+		result.Origin = *origin
+	}
+
+	if showExecution {
+		result.ExecutionHostId = input.ExecutionHostId
+		result.ExecutionHostName = input.ExecutionHostName
+		result.ExecutionKind = input.ExecutionKind
+	}
+
+	if showBranchInRow {
+		result.ShortBranchLabel = shortBranch
+	}
+
+	return result
 }
