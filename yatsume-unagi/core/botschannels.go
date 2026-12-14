@@ -743,6 +743,8 @@ func ChannelMarkdownConvert(markdown, format string) string {
 	normalized := replacer.Replace(markdown)
 	fmt := ChannelTextFormatNormalize(format)
 	switch fmt {
+	case ChannelTextPlain:
+		return convertToPlain(normalized)
 	case ChannelTextSlackMrkdwn:
 		return convertToSlackMrkdwn(normalized)
 	default:
@@ -821,13 +823,13 @@ func formatTableAsKeyValueList(headers []string, rows [][]string, boldKeys bool)
 				v = row[1]
 			}
 			if boldKeys {
-				sb.WriteString(fmt.Sprintf("- **%s**：%s", k, v))
+				fmt.Fprintf(&sb, "- **%s**：%s", k, v)
 			} else {
-				sb.WriteString(fmt.Sprintf("- %s：%s", k, v))
+				fmt.Fprintf(&sb, "- %s：%s", k, v)
 			}
 		} else {
 			parts := []string{}
-			for c := 0; c < len(headers); c++ {
+			for c := range headers {
 				key := headers[c]
 				val := ""
 				if c < len(row) {
@@ -984,4 +986,81 @@ func convertInlineSlackMrkdwn(line string) string {
 func escapeSlackMrkdwn(text string) string {
 	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 	return r.Replace(text)
+}
+
+func convertToPlain(input string) string {
+	lines := strings.Split(input, "\n")
+	sb := &strings.Builder{}
+	inCode := false
+
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if !inCode && CodeFenceOpenRegex.MatchString(line) {
+			inCode = true
+			continue
+		}
+		if inCode {
+			if CodeFenceCloseRegex.MatchString(line) {
+				inCode = false
+				continue
+			}
+			appendLine(sb, line)
+			continue
+		}
+
+		ok, idx, headers, rows := tryConsumeTable(lines, i)
+		if ok {
+			appendLine(sb, formatTableAsKeyValueList(headers, rows, false))
+			continue
+		}
+		i = idx
+
+		matches := HeadingRegex.FindStringSubmatch(line)
+		if len(matches) > 3 {
+			appendLine(sb, stripInlinePlain(matches[3]))
+			continue
+		}
+
+		trimmed := strings.TrimLeft(line, "\r\n")
+		if strings.HasPrefix(trimmed, "> ") {
+			appendLine(sb, "│ "+stripInlinePlain(trimmed[2:]))
+			continue
+		}
+
+		appendLine(sb, stripInlinePlain(line))
+	}
+
+	return sb.String()
+}
+
+func stripInlinePlain(line string) string {
+	s := MarkdownLinkRegex.ReplaceAllStringFunc(line, func(match string) string {
+		sub := MarkdownLinkRegex.FindStringSubmatch(match)
+		if len(sub) < 3 {
+			return match
+		}
+		label := sub[1]
+		url := sub[2]
+		if strings.EqualFold(label, url) {
+			return url
+		}
+		return fmt.Sprintf("%s (%s)", label, url)
+	})
+	s = InlineCodeRegex.ReplaceAllString(s, "$1")
+	s = BoldRegex.ReplaceAllStringFunc(s, func(match string) string {
+		sub := BoldRegex.FindStringSubmatch(match)
+		if len(sub) < 3 {
+			return match
+		}
+
+		inner := sub[1]
+		if inner == "" {
+			inner = sub[2]
+		}
+		return inner
+	})
+	s = StrikeRegex.ReplaceAllString(s, "$1")
+	s = ItalicStarRegex.ReplaceAllString(s, "$1")
+	s = ItalicUnderscoreRegex.ReplaceAllString(s, "$1")
+	return s
 }
