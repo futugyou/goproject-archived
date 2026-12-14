@@ -580,3 +580,141 @@ func ChannelCommandParse(text, botHandle string) ChannelParsedCommand {
 		return ChannelParsedCommandNone
 	}
 }
+
+type ChannelDeliveryModeOption struct {
+	Mode           ChannelStreamMode
+	Supported      bool
+	Recommended    bool
+	DisabledReason string
+}
+
+var orderedModes = []ChannelStreamMode{
+	ChannelStreamNative,
+	ChannelStreamDraft,
+	ChannelStreamEdit,
+	ChannelStreamBlocks,
+	ChannelStreamFinal,
+}
+
+func IsChannelDeliveryModeSupported(capabilities *ChannelCapabilities, mode ChannelStreamMode, isGroup bool) bool {
+	if capabilities == nil {
+		capabilities = DefaultChannelCapabilities()
+	}
+
+	streamingMode := strings.ToLower(capabilities.Streaming.Mode)
+	if streamingMode == "" {
+		streamingMode = "none"
+	}
+
+	switch mode {
+	case ChannelStreamNative:
+		return streamingMode == string(ChannelStreamNative)
+	case ChannelStreamDraft:
+		return !isGroup && streamingMode == string(ChannelStreamDraft)
+	case ChannelStreamEdit:
+		return capabilities.Edit || streamingMode == string(ChannelStreamEdit)
+	default:
+		return true
+	}
+}
+
+func GetChannelDeliveryDisabledReason(capabilities *ChannelCapabilities, mode ChannelStreamMode, isGroup bool) string {
+	if IsChannelDeliveryModeSupported(capabilities, mode, isGroup) {
+		return ""
+	}
+	switch mode {
+	case ChannelStreamNative:
+		return "Platform does not support native streaming cards."
+	case ChannelStreamDraft:
+		if isGroup {
+			return "Draft streaming is only supported in direct messages."
+		}
+		return "Platform does not support draft streaming."
+	case ChannelStreamEdit:
+		return "Platform does not support editing sent messages."
+	default:
+		return "Unsupported by this platform."
+	}
+}
+
+func ResolveChannelStream(capabilities *ChannelCapabilities, delivery *ChannelDelivery, isGroup bool) ChannelStreamMode {
+	value := ""
+	if delivery != nil {
+		if isGroup {
+			value = string(delivery.GroupStreamMode)
+		} else {
+			value = string(delivery.StreamMode)
+		}
+	}
+	requested := ChannelStreamModeNormalize(value)
+	if requested == ChannelStreamAuto {
+		return resolveAuto(capabilities, isGroup)
+	}
+
+	if IsChannelDeliveryModeSupported(capabilities, requested, isGroup) {
+		return requested
+	}
+
+	// Degrade downward from requested mode to the first supported mode.
+	var idx = slices.Index(orderedModes, requested)
+	if idx < 0 {
+		idx = 0
+	}
+	for i := idx + 1; i < len(orderedModes); i++ {
+		if IsChannelDeliveryModeSupported(capabilities, orderedModes[i], isGroup) {
+			return orderedModes[i]
+		}
+	}
+	return ChannelStreamFinal
+}
+
+func resolveAuto(capabilities *ChannelCapabilities, isGroup bool) ChannelStreamMode {
+	dmMode := resolveFirstSupported(capabilities, false)
+	if !isGroup {
+		return dmMode
+	}
+
+	// Group rule: native does NOT degrade (in-place card update avoids spamming).
+	if dmMode == ChannelStreamNative {
+		return ChannelStreamNative
+	}
+
+	// All other modes degrade one notch in groups (e.g. Telegram draft -> edit, edit -> blocks, blocks -> final).
+	dmIdx := slices.Index(orderedModes, dmMode)
+	if dmIdx < 0 {
+		return ChannelStreamFinal
+	}
+	for i := dmIdx + 1; i < len(orderedModes); i++ {
+		if IsChannelDeliveryModeSupported(capabilities, orderedModes[i], true) {
+			return orderedModes[i]
+		}
+	}
+	return ChannelStreamFinal
+}
+
+func resolveFirstSupported(capabilities *ChannelCapabilities, isGroup bool) ChannelStreamMode {
+	for _, mode := range orderedModes {
+		if IsChannelDeliveryModeSupported(capabilities, mode, isGroup) {
+			return mode
+		}
+	}
+	return ChannelStreamFinal
+}
+
+func GetChannelDeliveryModeOptions(capabilities *ChannelCapabilities, isGroup bool) []ChannelDeliveryModeOption {
+	recommended := resolveAuto(capabilities, isGroup)
+	list := make([]ChannelDeliveryModeOption, len(orderedModes))
+	for _, mode := range orderedModes {
+		supported := IsChannelDeliveryModeSupported(capabilities, mode, isGroup)
+		option := ChannelDeliveryModeOption{
+			Mode:        mode,
+			Supported:   supported,
+			Recommended: supported && mode == recommended,
+		}
+		if !supported {
+			option.DisabledReason = GetChannelDeliveryDisabledReason(capabilities, mode, isGroup)
+		}
+		list = append(list, option)
+	}
+	return list
+}

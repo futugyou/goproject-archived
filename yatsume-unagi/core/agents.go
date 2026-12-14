@@ -932,9 +932,10 @@ func CollabPerspectiveResolve(input CollabPerspectiveInput) CollabPresentation {
 		kind = origin.Kind
 	}
 	showOrigin := false
-	if kind == CollabOriginKindLocalParentElsewhere {
+	switch kind {
+	case CollabOriginKindLocalParentElsewhere:
 		showOrigin = !input.IsNestedUnderParent
-	} else if kind == CollabOriginKindOtherDevice {
+	case CollabOriginKindOtherDevice:
 		showOrigin = true
 	}
 
