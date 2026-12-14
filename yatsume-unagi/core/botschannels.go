@@ -704,7 +704,7 @@ func resolveFirstSupported(capabilities *ChannelCapabilities, isGroup bool) Chan
 func GetChannelDeliveryModeOptions(capabilities *ChannelCapabilities, isGroup bool) []ChannelDeliveryModeOption {
 	recommended := resolveAuto(capabilities, isGroup)
 	list := make([]ChannelDeliveryModeOption, len(orderedModes))
-	for _, mode := range orderedModes {
+	for i, mode := range orderedModes {
 		supported := IsChannelDeliveryModeSupported(capabilities, mode, isGroup)
 		option := ChannelDeliveryModeOption{
 			Mode:        mode,
@@ -714,7 +714,7 @@ func GetChannelDeliveryModeOptions(capabilities *ChannelCapabilities, isGroup bo
 		if !supported {
 			option.DisabledReason = GetChannelDeliveryDisabledReason(capabilities, mode, isGroup)
 		}
-		list = append(list, option)
+		list[i] = option
 	}
 	return list
 }
