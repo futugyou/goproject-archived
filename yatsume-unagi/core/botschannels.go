@@ -743,16 +743,27 @@ func ChannelMarkdownConvert(markdown, format string) string {
 	replacer := strings.NewReplacer("\r\n", "\n", "\r", "\n")
 	normalized := replacer.Replace(markdown)
 	fmt := ChannelTextFormatNormalize(format)
+
 	switch fmt {
 	case ChannelTextPlain:
 		return convertToPlain(normalized)
 	case ChannelTextTelegramHtml:
 		return convertToTelegramHtml(normalized)
+	case ChannelTextLarkMd:
+		return convertToLarkMd(normalized)
+	case ChannelTextDingTalkMd:
+		return convertToDingTalkMd(normalized)
 	case ChannelTextSlackMrkdwn:
 		return convertToSlackMrkdwn(normalized)
 	default:
 		return convertToNormalizedMarkdown(normalized)
 	}
+}
+
+func convertToLarkMd(input string) string {
+	// Lark/Feishu CardKit markdown supports **bold**, *italic*, ~~strike~~, `code`, fenced code, [text](url),
+	// but headings and GFM tables are safer downgraded to bold and key-value lists.
+	return convertToNormalizedMarkdown(input)
 }
 
 func appendLine(sb *strings.Builder, line string) {
@@ -1219,4 +1230,45 @@ func convertInlineTelegramHtml(line string) string {
 	}
 
 	return escaped
+}
+
+func convertToDingTalkMd(input string) string {
+	// DingTalk AI Card & markdown messages support **bold**, *italic*, `code`, fenced code, [text](url), > quote, lists;
+	// GFM tables are downgraded to key-value lists, headings to bold, and ~~strike~~ is stripped (inconsistently rendered).
+	lines := strings.Split(input, "\n")
+	sb := &strings.Builder{}
+	inCode := false
+
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if !inCode && CodeFenceOpenRegex.MatchString(line) {
+			inCode = true
+			appendLine(sb, line)
+			continue
+		}
+		if inCode {
+			if CodeFenceCloseRegex.MatchString(line) {
+				inCode = false
+			}
+			appendLine(sb, line)
+			continue
+		}
+
+		ok, idx, headers, rows := tryConsumeTable(lines, i)
+		if ok {
+			appendLine(sb, formatTableAsKeyValueList(headers, rows, true))
+			continue
+		}
+		i = idx
+
+		heading := HeadingRegex.FindStringSubmatch(line)
+		if len(heading) > 3 {
+			appendLine(sb, fmt.Sprintf("**%s**", StrikeRegex.ReplaceAllString(heading[3], "$1")))
+			continue
+		}
+
+		appendLine(sb, StrikeRegex.ReplaceAllString(line, "$1"))
+	}
+
+	return sb.String()
 }
