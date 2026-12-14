@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"html"
 	"maps"
 	"regexp"
 	"slices"
@@ -745,6 +746,8 @@ func ChannelMarkdownConvert(markdown, format string) string {
 	switch fmt {
 	case ChannelTextPlain:
 		return convertToPlain(normalized)
+	case ChannelTextTelegramHtml:
+		return convertToTelegramHtml(normalized)
 	case ChannelTextSlackMrkdwn:
 		return convertToSlackMrkdwn(normalized)
 	default:
@@ -1063,4 +1066,157 @@ func stripInlinePlain(line string) string {
 	s = ItalicStarRegex.ReplaceAllString(s, "$1")
 	s = ItalicUnderscoreRegex.ReplaceAllString(s, "$1")
 	return s
+}
+
+func convertToTelegramHtml(input string) string {
+	lines := strings.Split(input, "\n")
+	sb := &strings.Builder{}
+	inCode := false
+	codeLang := ""
+	codeBuf := &strings.Builder{}
+	quoteLines := []string{}
+
+	flushQuote := func() {
+		if len(quoteLines) == 0 {
+			return
+		}
+		appendLine(sb, fmt.Sprintf("<blockquote>%s</blockquote>", strings.Join(quoteLines, "\n")))
+		quoteLines = nil
+	}
+
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if !inCode {
+			openMatch := CodeFenceOpenRegex.FindStringSubmatch(line)
+			if len(openMatch) > 1 {
+				flushQuote()
+				inCode = true
+				codeLang = openMatch[1]
+				codeBuf.Reset()
+				continue
+			}
+		} else {
+			if CodeFenceCloseRegex.MatchString(line) {
+				inCode = false
+				escapedCode := escapeHtml(codeBuf.String())
+				block := fmt.Sprintf("<pre><code>%s</code></pre>", escapedCode)
+				if codeLang != "" {
+					block = fmt.Sprintf("<pre><code class=\"language-%s\">%s</code></pre>", escapeHtml(codeLang), escapedCode)
+				}
+
+				appendLine(sb, block)
+				codeLang = ""
+				codeBuf.Reset()
+				continue
+			}
+			if codeBuf.Len() > 0 {
+				codeBuf.WriteString("\n")
+			}
+			codeBuf.WriteString(line)
+			continue
+		}
+
+		ok, idx, headers, rows := tryConsumeTable(lines, i)
+		if ok {
+			flushQuote()
+			kvText := formatTableAsKeyValueList(headers, rows, false)
+			appendLine(sb, fmt.Sprintf("<pre>%s</pre>", escapeHtml(kvText)))
+			continue
+		}
+		i = idx
+
+		trimmedStart := strings.TrimLeft(line, "\r\n")
+		if strings.HasPrefix(trimmedStart, "> ") || trimmedStart == ">" {
+			content := ""
+			if len(trimmedStart) > 1 {
+				content = trimmedStart[2:]
+			}
+			quoteLines = append(quoteLines, convertInlineTelegramHtml(content))
+			continue
+		}
+		flushQuote()
+
+		matches := HeadingRegex.FindStringSubmatch(line)
+		if len(matches) > 3 {
+			appendLine(sb, fmt.Sprintf("<b>%s</b>", convertInlineTelegramHtml(matches[3])))
+			continue
+		}
+
+		appendLine(sb, convertInlineTelegramHtml(line))
+	}
+
+	if inCode {
+		escapedCode := escapeHtml(codeBuf.String())
+		block := fmt.Sprintf("<pre><code>%s</code></pre>", escapedCode)
+		if codeLang != "" {
+			block = fmt.Sprintf("<pre><code class=\"language-%s\">%s</code></pre>", escapeHtml(codeLang), escapedCode)
+		}
+		appendLine(sb, block)
+	}
+
+	flushQuote()
+	return sb.String()
+}
+
+func escapeHtml(text string) string {
+	return strings.ReplaceAll(html.EscapeString(text), "&#39;", "'")
+}
+
+func convertInlineTelegramHtml(line string) string {
+	if line == "" {
+		return ""
+	}
+
+	// Protect inline code spans with placeholders first so HTML escaping and formatting don't touch them.
+	placeholders := []string{}
+	protectedLine := InlineCodeRegex.ReplaceAllStringFunc(line, func(match string) string {
+		sub := InlineCodeRegex.FindStringSubmatch(match)
+		if len(sub) < 2 {
+			return match
+		}
+
+		idx := len(sub)
+		placeholders = append(placeholders, fmt.Sprintf("<code>%s</code>", escapeHtml(sub[1])))
+		return fmt.Sprintf("\u0000CODE%d\u0000", idx)
+	})
+
+	// Protect links next so URL characters aren't broken by italic underscores.
+	protectedLine = MarkdownLinkRegex.ReplaceAllStringFunc(protectedLine, func(match string) string {
+		sub := MarkdownLinkRegex.FindStringSubmatch(match)
+		if len(sub) < 3 {
+			return match
+		}
+
+		idx := len(sub)
+		label := escapeHtml(sub[1])
+		url := escapeHtml(sub[2])
+		placeholders = append(placeholders, fmt.Sprintf("<a href=\"%s\">%s</a>", url, label))
+		return fmt.Sprintf("\u0000CODE%d\u0000", idx)
+	})
+
+	escaped := escapeHtml(protectedLine)
+	escaped = BoldRegex.ReplaceAllStringFunc(escaped, func(match string) string {
+		sub := BoldRegex.FindStringSubmatch(match)
+		if len(sub) < 3 {
+			return match
+		}
+
+		inner := sub[1]
+		if inner == "" {
+			inner = sub[2]
+		}
+
+		return inner
+	})
+
+	escaped = StrikeRegex.ReplaceAllString(escaped, "<s>$1</s>")
+	escaped = ItalicStarRegex.ReplaceAllString(escaped, "<i>$1</i>")
+	escaped = ItalicUnderscoreRegex.ReplaceAllString(escaped, "<i>$1</i>")
+
+	// Restore in reverse order so nested placeholders such as [`code`](url) expand outer links first, then inner code spans.
+	for i := len(placeholders) - 1; i >= 0; i-- {
+		escaped = strings.ReplaceAll(escaped, fmt.Sprintf("\u0000CODE%d\u0000", i), placeholders[i])
+	}
+
+	return escaped
 }
