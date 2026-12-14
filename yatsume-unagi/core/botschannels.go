@@ -2,7 +2,9 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -717,4 +719,269 @@ func GetChannelDeliveryModeOptions(capabilities *ChannelCapabilities, isGroup bo
 		list[i] = option
 	}
 	return list
+}
+
+var (
+	HeadingRegex          = regexp.MustCompile(`^(\s*)(#{1,6})\s+(.+?)\s*#*\s*$`)
+	TableSeparatorRegex   = regexp.MustCompile(`^\s*\|?[\s:\-]+\|[\s:\-|]*$`)
+	CodeFenceOpenRegex    = regexp.MustCompile("^\\s*```([A-Za-z0-9_+\\-.#]*)\\s*$")
+	CodeFenceCloseRegex   = regexp.MustCompile("^\\s*```\\s*$")
+	InlineCodeRegex       = regexp.MustCompile("`([^`\\r\\n]+)`")
+	MarkdownLinkRegex     = regexp.MustCompile(`\[([^\]]+)\]\(([^)\s]+)\)`)
+	BoldRegex             = regexp.MustCompile(`\*\*(.+?)\*\*|__(.+?)__`)
+	StrikeRegex           = regexp.MustCompile(`~~(.+?)~~`)
+	ItalicStarRegex       = regexp.MustCompile(`(^|[^*])\*([^\s*](?:.*?[^\s*])?)\*([^*]|$)`)
+	ItalicUnderscoreRegex = regexp.MustCompile(`(^|[^A-Za-z0-9_])_([^\s_](?:.*?[^\s_])?)_([^A-Za-z0-9_]|$)`)
+)
+
+func ChannelMarkdownConvert(markdown, format string) string {
+	if markdown == "" {
+		return ""
+	}
+
+	replacer := strings.NewReplacer("\r\n", "\n", "\r", "\n")
+	normalized := replacer.Replace(markdown)
+	fmt := ChannelTextFormatNormalize(format)
+	switch fmt {
+	case ChannelTextSlackMrkdwn:
+		return convertToSlackMrkdwn(normalized)
+	default:
+		return convertToNormalizedMarkdown(normalized)
+	}
+}
+
+func appendLine(sb *strings.Builder, line string) {
+	if sb.Len() > 0 {
+		sb.WriteString("\n")
+	}
+	sb.WriteString(line)
+	sb.WriteString("\n")
+}
+
+func splitTableRow(line string) []string {
+	trimmed := strings.TrimSpace(line)
+	trimmed = strings.TrimPrefix(trimmed, "|")
+	trimmed = strings.TrimSuffix(trimmed, "|")
+	cells := strings.Split(trimmed, "|")
+	result := make([]string, len(cells))
+	for i, cell := range cells {
+		result[i] = strings.TrimSpace(cell)
+	}
+	return result
+}
+
+func tryConsumeTable(lines []string, index int) (ok bool, idx int, headers []string, rows [][]string) {
+	if index+1 >= len(lines) {
+		return
+	}
+
+	headerLine := lines[index]
+	sepLine := lines[index+1]
+	if !strings.Contains(headerLine, "|") || !TableSeparatorRegex.MatchString(sepLine) {
+		return
+	}
+
+	parsedHeaders := splitTableRow(headerLine)
+	if len(parsedHeaders) == 0 {
+		return
+	}
+
+	parsedRows := [][]string{}
+	j := index + 2
+	for j < len(lines) && strings.Contains(lines[j], "|") && lines[j] != "" {
+		parsedRows = append(parsedRows, splitTableRow(lines[j]))
+		j++
+	}
+
+	headers = parsedHeaders
+	rows = parsedRows
+	idx = j - 1
+	ok = true
+	return
+}
+
+func formatTableAsKeyValueList(headers []string, rows [][]string, boldKeys bool) string {
+	if len(rows) == 0 {
+		return strings.Join(headers, " | ")
+	}
+
+	sb := strings.Builder{}
+	for r := 0; r < len(rows); r++ {
+		if r > 0 {
+			sb.WriteString("\n")
+		}
+		row := rows[r]
+		if len(headers) == 2 {
+			k := ""
+			v := ""
+			if len(row) > 0 {
+				k = row[0]
+			}
+			if len(row) > 1 {
+				v = row[1]
+			}
+			if boldKeys {
+				sb.WriteString(fmt.Sprintf("- **%s**：%s", k, v))
+			} else {
+				sb.WriteString(fmt.Sprintf("- %s：%s", k, v))
+			}
+		} else {
+			parts := []string{}
+			for c := 0; c < len(headers); c++ {
+				key := headers[c]
+				val := ""
+				if c < len(row) {
+					val = row[c]
+				}
+				if boldKeys {
+					parts = append(parts, fmt.Sprintf("**%s**：%s", key, val))
+				} else {
+					parts = append(parts, fmt.Sprintf("%s：%s", key, val))
+				}
+			}
+			sb.WriteString("- ")
+			sb.WriteString(strings.Join(parts, " · "))
+		}
+	}
+	return sb.String()
+}
+
+func convertToNormalizedMarkdown(input string) string {
+	lines := strings.Split(input, "\n")
+	sb := &strings.Builder{}
+	inCode := false
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if !inCode && CodeFenceOpenRegex.MatchString(line) {
+			inCode = true
+			appendLine(sb, line)
+			continue
+		}
+		if inCode {
+			if CodeFenceCloseRegex.MatchString(line) {
+				inCode = false
+			}
+			appendLine(sb, line)
+			continue
+		}
+
+		ok, index, headers, rows := tryConsumeTable(lines, i)
+		if ok {
+			appendLine(sb, formatTableAsKeyValueList(headers, rows, true))
+			continue
+		}
+		i = index
+
+		matches := HeadingRegex.FindStringSubmatch(line)
+		if len(matches) > 3 {
+			titleText := matches[3]
+			appendLine(sb, fmt.Sprintf("**%s**", titleText))
+			continue
+		}
+
+		appendLine(sb, line)
+	}
+
+	return sb.String()
+}
+
+func convertToSlackMrkdwn(input string) string {
+	// Slack mrkdwn: *bold*, _italic_, ~strike~, `code`, ```code``` (no lang), <url|label>, > quote.
+	lines := strings.Split(input, "\n")
+	sb := &strings.Builder{}
+	inCode := false
+
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if !inCode && CodeFenceOpenRegex.MatchString(line) {
+			inCode = true
+			appendLine(sb, "```")
+			continue
+		}
+		if inCode {
+			if CodeFenceCloseRegex.MatchString(line) {
+				inCode = false
+			}
+			appendLine(sb, line)
+			continue
+		}
+
+		ok, index, headers, rows := tryConsumeTable(lines, i)
+		if ok {
+			appendLine(sb, formatTableAsKeyValueList(headers, rows, false))
+			continue
+		}
+		i = index
+		matches := HeadingRegex.FindStringSubmatch(line)
+		if len(matches) > 3 {
+			titleText := matches[3]
+			appendLine(sb, fmt.Sprintf("*%s*", convertInlineSlackMrkdwn(titleText)))
+			continue
+		}
+
+		appendLine(sb, convertInlineSlackMrkdwn(line))
+	}
+
+	return sb.String()
+}
+
+func convertInlineSlackMrkdwn(line string) string {
+	if line == "" {
+		return ""
+	}
+
+	placeholders := []string{}
+	s := InlineCodeRegex.ReplaceAllStringFunc(line, func(match string) string {
+		sub := InlineCodeRegex.FindStringSubmatch(match)
+		if len(sub) < 2 {
+			return match
+		}
+		idx := len(placeholders)
+		placeholders = append(placeholders, "`"+escapeSlackMrkdwn(sub[1])+"`")
+		return fmt.Sprintf("\x00SLK%d\x00", idx)
+	})
+
+	s = MarkdownLinkRegex.ReplaceAllStringFunc(s, func(match string) string {
+		sub := MarkdownLinkRegex.FindStringSubmatch(match)
+		if len(sub) < 3 {
+			return match
+		}
+		idx := len(placeholders)
+		label := escapeSlackMrkdwn(sub[1])
+		url := escapeSlackMrkdwn(sub[2])
+		placeholders = append(placeholders, fmt.Sprintf("<%s|%s>", url, label))
+		return fmt.Sprintf("\x00SLK%d\x00", idx)
+	})
+
+	s = escapeSlackMrkdwn(s)
+	// Protect bold markers before italic star replacement so *bold* doesn't turn into _bold_.
+	s = BoldRegex.ReplaceAllStringFunc(s, func(match string) string {
+		sub := BoldRegex.FindStringSubmatch(match)
+		if len(sub) < 3 {
+			return match
+		}
+
+		inner := sub[1]
+		if inner == "" {
+			inner = sub[2]
+		}
+
+		idx := len(placeholders)
+		placeholders = append(placeholders, "*"+inner+"*")
+		return fmt.Sprintf("\x00SLK%d\x00", idx)
+	})
+
+	s = StrikeRegex.ReplaceAllString(s, "~$1~")
+	s = ItalicStarRegex.ReplaceAllString(s, "_$1_")
+
+	for i := len(placeholders) - 1; i >= 0; i-- {
+		s = strings.ReplaceAll(s, fmt.Sprintf("\x00SLK%d\x00", i), placeholders[i])
+	}
+
+	return s
+}
+
+func escapeSlackMrkdwn(text string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	return r.Replace(text)
 }
