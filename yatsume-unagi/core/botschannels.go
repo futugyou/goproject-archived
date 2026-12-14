@@ -753,6 +753,8 @@ func ChannelMarkdownConvert(markdown, format string) string {
 		return convertToLarkMd(normalized)
 	case ChannelTextDingTalkMd:
 		return convertToDingTalkMd(normalized)
+	case ChannelTextWeComMd:
+		return convertToWeComMd(normalized)
 	case ChannelTextSlackMrkdwn:
 		return convertToSlackMrkdwn(normalized)
 	default:
@@ -1268,6 +1270,52 @@ func convertToDingTalkMd(input string) string {
 		}
 
 		appendLine(sb, StrikeRegex.ReplaceAllString(line, "$1"))
+	}
+
+	return sb.String()
+}
+
+func convertToWeComMd(input string) string {
+	// WeCom intelligent bot stream markdown supports #, ##, ###, **bold**, *italic*, `code`, fenced code, [text](url), > quote;
+	// h4-h6 and GFM tables are downgraded cleanly so cards stay readable within 20480-byte UTF-8 streams.
+	lines := strings.Split(input, "\n")
+	sb := &strings.Builder{}
+	inCode := false
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if !inCode && CodeFenceOpenRegex.MatchString(line) {
+			inCode = true
+			appendLine(sb, line)
+			continue
+		}
+		if inCode {
+			if CodeFenceCloseRegex.MatchString(line) {
+				inCode = false
+			}
+			appendLine(sb, line)
+			continue
+		}
+
+		ok, idx, headers, rows := tryConsumeTable(lines, i)
+		if ok {
+			appendLine(sb, formatTableAsKeyValueList(headers, rows, true))
+			continue
+		}
+		i = idx
+
+		heading := HeadingRegex.FindStringSubmatch(line)
+		if len(heading) > 3 {
+			level := len(heading[2])
+			text := strings.TrimSpace(heading[3])
+			if level <= 3 {
+				appendLine(sb, fmt.Sprintf("#%d %s", level, text))
+			} else {
+				appendLine(sb, fmt.Sprintf("**%s**", text))
+			}
+			continue
+		}
+
+		appendLine(sb, line)
 	}
 
 	return sb.String()
