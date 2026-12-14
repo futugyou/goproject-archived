@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -476,4 +477,106 @@ type BotShareChannelDto struct {
 	DisplayName string
 	Permission  ChannelPermission  // ChannelPermissionAsk;
 	GroupPolicy ChannelGroupPolicy // ChannelGroupMention;
+}
+
+type ChannelCommandKind string
+
+var ChannelCommandNone ChannelCommandKind = "None"
+var ChannelCommandNew ChannelCommandKind = "New"
+var ChannelCommandStop ChannelCommandKind = "Stop"
+var ChannelCommandStatus ChannelCommandKind = "Status"
+var ChannelCommandHelp ChannelCommandKind = "Help"
+var ChannelCommandPair ChannelCommandKind = "Pair"
+var ChannelCommandApprove ChannelCommandKind = "Approve"
+var ChannelCommandDeny ChannelCommandKind = "Deny"
+
+type ChannelParsedCommand struct {
+	Kind           ChannelCommandKind
+	Argument       string
+	ApprovalNumber int
+}
+
+var ChannelParsedCommandNone = ChannelParsedCommand{Kind: ChannelCommandNone}
+
+func (c *ChannelParsedCommand) IsCommand() bool { return ChannelCommandNone != c.Kind }
+
+func ChannelCommandParse(text, botHandle string) ChannelParsedCommand {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ChannelParsedCommandNone
+	}
+
+	if !strings.HasPrefix(text, "/") {
+		return ChannelParsedCommandNone
+	}
+
+	firstSpace := strings.IndexAny(text, " \t\r\n")
+	rest := ""
+	if firstSpace >= 0 {
+		text = text[:firstSpace]
+		rest = strings.TrimSpace(text[firstSpace+1:])
+	}
+
+	atIdx := strings.Index(text, "@")
+	if atIdx > 0 {
+		targetHandle := strings.TrimSpace(text[atIdx+1:])
+		if botHandle != "" {
+			expected := strings.TrimLeft(strings.TrimSpace(botHandle), "@")
+			if expected != "" && !strings.EqualFold(targetHandle, expected) {
+				return ChannelParsedCommandNone
+			}
+		}
+	}
+	cmd := text
+	if atIdx > 0 {
+		cmd = text[:atIdx]
+	}
+
+	var tryParseApprovalNumber = func(arg string) (ok bool, number int) {
+		if arg == "" {
+			return
+		}
+		token, _, _ := strings.Cut(arg, " \t")
+		token = strings.TrimPrefix(token, "#")
+		number, err := strconv.Atoi(token)
+		if err != nil || number <= 0 {
+			return
+		}
+		ok = true
+		return
+	}
+
+	cmd = strings.ToLower(cmd)
+	switch cmd {
+	case "/new":
+		return ChannelParsedCommand{Kind: ChannelCommandNew, Argument: rest}
+	case "/stop":
+		return ChannelParsedCommand{Kind: ChannelCommandStop}
+	case "/status":
+		return ChannelParsedCommand{Kind: ChannelCommandStatus}
+	case "/help":
+		return ChannelParsedCommand{Kind: ChannelCommandHelp}
+	case "/pair":
+		return ChannelParsedCommand{Kind: ChannelCommandPair, Argument: rest}
+	case "/start":
+		if strings.HasPrefix(rest, "pair-") {
+			code := strings.TrimSpace(rest[5:])
+			return ChannelParsedCommand{Kind: ChannelCommandPair, Argument: code}
+		}
+		return ChannelParsedCommandNone
+	case "/y":
+		ok, approveNum := tryParseApprovalNumber(rest)
+		if ok {
+			return ChannelParsedCommand{Kind: ChannelCommandApprove, Argument: rest, ApprovalNumber: approveNum}
+		}
+		return ChannelParsedCommand{Kind: ChannelCommandApprove, Argument: rest}
+	case "/n":
+		ok, denyNum := tryParseApprovalNumber(rest)
+		if ok {
+			return ChannelParsedCommand{Kind: ChannelCommandDeny, Argument: rest, ApprovalNumber: denyNum}
+		}
+		return ChannelParsedCommand{Kind: ChannelCommandDeny, Argument: rest}
+	default:
+		return ChannelParsedCommandNone
+	}
 }
