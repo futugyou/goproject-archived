@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"html"
 	"maps"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/google/uuid"
 )
@@ -1319,4 +1321,262 @@ func convertToWeComMd(input string) string {
 	}
 
 	return sb.String()
+}
+
+var markdownFenceRegex = regexp.MustCompile(`^\s*` + "```" + `([A-Za-z0-9_+\-.#]*)\s*$`)
+
+func ChannelMessageChunk(text string, maxLength int, format string) []string {
+	if text == "" {
+		return []string{}
+	}
+	replacer := strings.NewReplacer("\r\n", "\n", "\r", "\n")
+	normalized := replacer.Replace(text)
+	if maxLength <= 0 {
+		maxLength = 4096
+	}
+
+	// Reserve 5% headroom for formatting overhead / multi-byte expansion.
+	targetLimit := int(max(32, math.Floor(float64(maxLength)*0.95)))
+	if len(normalized) <= targetLimit {
+		return []string{normalized}
+	}
+
+	fm := ChannelTextFormatNormalize(format)
+	var isTelegramHtml = fm == ChannelTextTelegramHtml
+
+	// Reserve room for part marker "\n(99/99)" plus closing code fence overhead.
+	markerReserve := 12
+	fenceReserve := 24
+	bodyLimit := max(20, targetLimit-markerReserve-fenceReserve)
+
+	rawChunks := []string{}
+	if isTelegramHtml {
+		rawChunks = splitTelegramHtml(normalized, bodyLimit)
+	} else {
+		rawChunks = splitMarkdownOrPlain(normalized, bodyLimit)
+	}
+
+	if len(rawChunks) <= 1 {
+		return rawChunks
+	}
+
+	total := len(rawChunks)
+	numbered := make([]string, total)
+	for i := 0; i < total; i++ {
+		marker := fmt.Sprintf("\n(%d/%d)", i+1, total)
+		chunk := rawChunks[i]
+		if len(chunk)+len(marker) > maxLength {
+			allowed := max(1, maxLength-len(marker))
+			chunk = safeTruncate(chunk, allowed)
+		}
+		numbered[i] = chunk + marker
+	}
+	return numbered
+}
+
+func splitTelegramHtml(remaining string, bodyLimit int) []string {
+	chunks := []string{}
+	openPreTag := ""
+
+	for len(remaining) > 0 {
+		prefix := openPreTag
+		available := max(16, bodyLimit-len(prefix))
+
+		if len(remaining) <= available {
+			chunks = append(chunks, prefix+remaining)
+			break
+		}
+
+		splitAt := findBestSplitIndex(remaining, available, true)
+		slice := strings.TrimRight(remaining[:splitAt], "\n")
+		if len(slice) == 0 {
+			slice = safeHtmlSlice(remaining, available)
+			splitAt = len(slice)
+		}
+
+		nextOpenPre := trackTelegramPreState(openPreTag, slice)
+		chunkText := prefix + slice
+		if nextOpenPre != "" {
+			if strings.Contains(nextOpenPre, "<code") {
+				chunkText += "</code></pre>"
+			} else {
+				chunkText += "</pre>"
+			}
+		}
+
+		chunks = append(chunks, chunkText)
+		openPreTag = nextOpenPre
+		remaining = strings.TrimLeft(remaining[splitAt:], "\n")
+	}
+
+	return chunks
+}
+
+func splitMarkdownOrPlain(remaining string, bodyLimit int) []string {
+	chunks := []string{}
+	openFenceLang := ""
+
+	for len(remaining) > 0 {
+		prefix := ""
+		if openFenceLang != "" {
+			prefix = fmt.Sprintf("```%s\n", openFenceLang)
+		}
+		available := max(16, bodyLimit-len(prefix))
+
+		if len(remaining) <= available {
+			last := prefix + remaining
+			chunks = append(chunks, last)
+			break
+		}
+
+		splitAt := findBestSplitIndex(remaining, available, false)
+		slice := strings.TrimRight(remaining[:splitAt], "\n")
+		if len(slice) == 0 {
+			slice = remaining[:min(available, len(remaining))]
+			splitAt = len(slice)
+		}
+
+		// Compute fence state after this slice.
+		nextOpenLang := trackMarkdownFenceState(openFenceLang, slice)
+		chunkText := prefix + slice
+		if nextOpenLang != "" {
+			chunkText += "\n```"
+		}
+
+		chunks = append(chunks, chunkText)
+		openFenceLang = nextOpenLang
+		remaining = strings.TrimLeft(remaining[splitAt:], "\n")
+	}
+
+	return chunks
+}
+
+const (
+	surrogateHighMin uint16 = 0xD800
+	surrogateHighMax uint16 = 0xDBFF
+)
+
+func isHighSurrogate(r uint16) bool {
+	return r >= surrogateHighMin && r <= surrogateHighMax
+}
+
+func safeTruncate(text string, maxChars int) string {
+	runes := []rune(text)
+	n := len(runes)
+	if n <= maxChars {
+		return text
+	}
+
+	if maxChars > n {
+		maxChars = n
+	}
+
+	return string(runes[:maxChars])
+}
+
+func findBestSplitIndex(text string, maxChars int, avoidHtmlTag bool) int {
+	limit := min(maxChars, len(text))
+	if limit >= len(text) {
+		return len(text)
+	}
+
+	if avoidHtmlTag {
+		limit = adjustOutOfHtmlTagOrEntity(text, limit)
+	}
+
+	// 1. Prefer paragraph boundary ("\n\n") in the back 60% of the window.
+	minAcceptable := max(1, limit/3)
+	paraIdx := strings.LastIndex(text[:limit], "\n\n")
+	if paraIdx >= minAcceptable {
+		return paraIdx + 2
+	}
+
+	// 2. Prefer line boundary ("\n").
+	lineIdx := strings.LastIndex(text[:limit], "\n")
+	if lineIdx >= minAcceptable {
+		return lineIdx + 1
+	}
+
+	// 3. Space boundary.
+	spaceIdx := strings.LastIndex(text[:limit], " ")
+	if spaceIdx >= minAcceptable {
+		return spaceIdx + 1
+	}
+
+	// 4. Hard boundary (avoid splitting surrogate pair).
+	t := utf16.Encode([]rune(text))
+	if limit > 1 && isHighSurrogate(t[limit-1]) {
+		limit--
+	}
+	return max(1, limit)
+}
+
+func safeHtmlSlice(text string, maxChars int) string {
+	limit := adjustOutOfHtmlTagOrEntity(text, min(maxChars, len(text)))
+	return safeTruncate(text, limit)
+}
+
+func trackTelegramPreState(state, slice string) string {
+	pos := 0
+	for pos < len(slice) {
+		if state == "" {
+			openPre := strings.Index(slice, "<pre>")
+			if openPre < 0 {
+				break
+			}
+			afterPre := openPre + 5
+			if afterPre < len(slice) && strings.HasPrefix(slice[afterPre:], "<code") {
+				closeAngle := strings.Index(slice, ">")
+				if closeAngle > afterPre {
+					state = slice[openPre:(closeAngle + 1)]
+					pos = closeAngle + 1
+					continue
+				}
+			}
+			state = "<pre>"
+			pos = afterPre
+		} else {
+			closePre := strings.Index(slice[pos:], "</pre>")
+			if closePre < 0 {
+				break
+			}
+			state = ""
+			pos = closePre + 6
+		}
+	}
+	return state
+}
+
+func trackMarkdownFenceState(state, slice string) string {
+	for _, line := range strings.Split(slice, "\n") {
+		matches := markdownFenceRegex.FindStringSubmatch(line)
+		if matches == nil {
+			continue
+		}
+		lang := strings.TrimSpace(matches[1])
+		if state == "" {
+			state = lang
+		} else if lang == "" {
+			state = ""
+		}
+	}
+	return state
+}
+
+func adjustOutOfHtmlTagOrEntity(text string, limit int) int {
+	// Don't split inside "<...>"
+	lastLt := strings.LastIndex(text[:limit], "<")
+	lastGt := strings.LastIndex(text[:limit], ">")
+	if lastLt > lastGt && lastLt > 0 {
+		limit = lastLt
+	}
+
+	// Don't split inside "&...;"
+	lastAmp := strings.LastIndex(text[:limit], "&")
+	lastSemi := strings.LastIndex(text[:limit], ";")
+	if lastAmp > lastSemi && limit-lastAmp <= 10 && lastAmp > 0 {
+		limit = lastAmp
+	}
+
+	return max(1, limit)
 }
