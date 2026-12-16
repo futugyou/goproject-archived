@@ -2011,3 +2011,44 @@ func ChannelPromptEnvelopeTryParse(text string) *ParsedChannelEnvelope {
 		Body:         strings.TrimRight(body, "\r\n"),
 	}
 }
+
+var (
+	// OpenAI / Anthropic / Stripe-like secret keys: sk-..., sk-ant-..., sk-proj-...
+	skKeyRegex = regexp.MustCompile(`\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_\-]{20,}\b`)
+
+	// GitHub personal/OAuth/fine-grained tokens
+	githubTokenRegex = regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b`)
+
+	// Telegram Bot API token: <bot_id>:<secret>
+	telegramTokenRegex = regexp.MustCompile(`(^|[^0-9])(\d{6,12}:[A-Za-z0-9_\-]{20,})`)
+
+	// Slack tokens
+	slackTokenRegex = regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9\-]{16,}\b`)
+
+	// AWS Access Key ID
+	awsAccessKeyRegex = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
+
+	// Bearer / Basic Authorization headers
+	bearerTokenRegex = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]{16,}=*`)
+
+	// PEM private key blocks (Go 中 [\s\S]*? 同样可以跨行匹配)
+	pemPrivateKeyRegex = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`)
+)
+
+// Redact 对文本中的各类敏感渠道密钥进行脱敏处理
+func ChannelSecretRedact(text string) string {
+	if text == "" {
+		return ""
+	}
+
+	result := DeepLinkRedactText(text)
+	result = pemPrivateKeyRegex.ReplaceAllString(result, "[REDACTED]")
+	result = skKeyRegex.ReplaceAllString(result, "[REDACTED]")
+	result = githubTokenRegex.ReplaceAllString(result, "[REDACTED]")
+	result = telegramTokenRegex.ReplaceAllString(result, "${1}"+"[REDACTED]")
+	result = slackTokenRegex.ReplaceAllString(result, "[REDACTED]")
+	result = awsAccessKeyRegex.ReplaceAllString(result, "[REDACTED]")
+	result = bearerTokenRegex.ReplaceAllString(result, "${1}"+"[REDACTED]")
+
+	return result
+}
