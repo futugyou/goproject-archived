@@ -10,7 +10,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 	"unicode/utf16"
 
 	"github.com/google/uuid"
@@ -1579,4 +1581,140 @@ func adjustOutOfHtmlTagOrEntity(text string, limit int) int {
 	}
 
 	return max(1, limit)
+}
+
+type ChannelPairingVerifyOutcome string
+
+var ChannelPairingVerifySuccess ChannelPairingVerifyOutcome = "Success"
+var ChannelPairingVerifyInvalidCode ChannelPairingVerifyOutcome = "InvalidCode"
+var ChannelPairingVerifyExpired ChannelPairingVerifyOutcome = "Expired"
+var ChannelPairingVerifyRateLimited ChannelPairingVerifyOutcome = "RateLimited"
+
+type ChannelPairingVerifyResult struct {
+	Outcome        ChannelPairingVerifyOutcome
+	MatchedRequest *ChannelPendingRequest
+}
+
+const ChannelPairingAlphabet string = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+const ChannelPairingCodeLength int = 8
+const ChannelPairingMaxPendingPerChannel int = ChannelAccessMaxPendingRequests
+const ChannelPairingMaxAttemptsPerSenderPerHour int = 5
+
+var ChannelPairingCodeLifetime = time.Duration(time.Hour)
+var ChannelPairingRateLimitWindow = time.Duration(time.Hour)
+
+type ChannelPairingManager struct {
+	attemptLog map[string][]time.Time
+	mu         sync.Mutex
+}
+
+func ChannelPairingNormalizeCode(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+
+	raw = strings.TrimPrefix(raw, "pair-")
+	clean := []rune{}
+	len := 0
+	for _, ch := range raw {
+		if ch == '-' || ch == ' ' || ch == '_' {
+			continue
+		}
+
+		if len >= ChannelPairingCodeLength {
+			return ""
+		}
+		clean[len] = unicode.ToUpper(ch)
+		len++
+	}
+	if len != ChannelPairingCodeLength {
+		return ""
+	}
+	return fmt.Sprintf("%s-%s", string(clean[:4]), string(clean[4:]))
+}
+
+func (c *ChannelPairingManager) TryVerify(
+	bindingId string,
+	access *ChannelAccess,
+	sender ChannelIdentity,
+	rawCode string,
+	now time.Time) ChannelPairingVerifyResult {
+	senderKey := fmt.Sprintf("%s:%s", bindingId, sender.Id)
+
+	c.mu.Lock()
+	attempts, ok := c.attemptLog[senderKey]
+	if !ok {
+		attempts = []time.Time{}
+		c.attemptLog[senderKey] = attempts
+	}
+	cutoff := now.Add(-ChannelPairingCodeLifetime)
+	attempts = slices.DeleteFunc(attempts, func(t time.Time) bool {
+		if t.Before(cutoff) {
+			return true
+		}
+		return false
+	})
+	if len(attempts) >= ChannelPairingMaxAttemptsPerSenderPerHour {
+		return ChannelPairingVerifyResult{Outcome: ChannelPairingVerifyRateLimited}
+	}
+
+	attempts = append(attempts, now)
+	c.attemptLog[senderKey] = attempts
+	c.mu.Unlock()
+
+	normalized := ChannelPairingNormalizeCode(rawCode)
+	if normalized == "" {
+		return ChannelPairingVerifyResult{Outcome: ChannelPairingVerifyInvalidCode}
+	}
+
+	var match *ChannelPendingRequest
+	for _, v := range access.PendingRequests {
+		if ChannelPairingNormalizeCode(v.Code) == normalized {
+			match = &v
+			break
+		}
+	}
+	if match == nil {
+		return ChannelPairingVerifyResult{Outcome: ChannelPairingVerifyInvalidCode}
+	}
+
+	if match.ExpiresAt.Before(now) {
+		access.PendingRequests = slices.DeleteFunc(access.PendingRequests, func(a ChannelPendingRequest) bool {
+			if a.Code == match.Code {
+				return true
+			}
+			return false
+		})
+		return ChannelPairingVerifyResult{Outcome: ChannelPairingVerifyExpired}
+	}
+
+	// If the request was bound to a specific sender, verify it matches (host-issued codes have empty Sender.Id).
+	if match.Sender.Id != "" && !strings.EqualFold(match.Sender.Id, sender.Id) {
+		return ChannelPairingVerifyResult{Outcome: ChannelPairingVerifyInvalidCode}
+	}
+
+	// Single-use: remove immediately on match.
+	access.PendingRequests = slices.DeleteFunc(access.PendingRequests, func(a ChannelPendingRequest) bool {
+		if a.Code == match.Code {
+			return true
+		}
+		return false
+	})
+
+	identity := ChannelIdentity{
+		Id:      sender.Id,
+		Name:    sender.Name,
+		Handle:  sender.Handle,
+		AddedAt: now,
+	}
+
+	// Host-issued pairing with no owners yet promotes the first paired user to owner; otherwise add to Allowed.
+	if match.Sender.Id == "" && len(access.Owners) == 0 {
+		access.Owners = append(access.Owners, identity)
+	} else if !access.IsAllowed(sender.Id) {
+		access.Allowed = append(access.Allowed, identity)
+	}
+
+	return ChannelPairingVerifyResult{Outcome: ChannelPairingVerifySuccess, MatchedRequest: match}
 }
