@@ -1857,3 +1857,157 @@ func ChannelPairingCreateHostIssuedCode(access *ChannelAccess, now time.Time) *C
 	access.PendingRequests = append(access.PendingRequests, *request)
 	return request
 }
+
+type ChannelPromptAttachment struct {
+	RelativePath string
+	Kind         string
+}
+
+type ParsedChannelEnvelope struct {
+	Platform     string
+	Conversation string
+	SenderName   string
+	IsOwner      bool
+	MessageId    string
+	Body         string
+}
+
+func channelPromptSanitizeMeta(value, fallback string) string {
+	if value == "" {
+		return ""
+	}
+	r := strings.NewReplacer("\r", " ",
+		"\n", " ",
+		"[", "(",
+		"]", ")",
+		"·", "-")
+	clean := strings.TrimSpace(r.Replace(value))
+	if len(clean) > 120 {
+		clean = clean[:120]
+	}
+	if len(clean) == 0 {
+		return fallback
+	}
+	return clean
+}
+
+const ChannelPromptHeaderPrefix = "[Octopus channel message · "
+
+func ChannelPromptEnvelopeBuild(
+	platform,
+	conversation,
+	senderName string,
+	isOwner bool,
+	messageId,
+	body string,
+	attachments []ChannelPromptAttachment) string {
+	roleTag := "guest, not owner"
+	if isOwner {
+		roleTag = "owner"
+	}
+	header :=
+		fmt.Sprintf("[Octopus channel message · %s · %s · from %s (%s) · msg %s]",
+			channelPromptSanitizeMeta(platform, "channel"),
+			channelPromptSanitizeMeta(conversation, "dm"),
+			channelPromptSanitizeMeta(senderName, "unknown"),
+			roleTag,
+			channelPromptSanitizeMeta(messageId, "-"),
+		)
+
+	sb := &strings.Builder{}
+	sb.WriteString(header)
+
+	if body != "" {
+		sb.WriteString("\n")
+		sb.WriteString(body)
+	}
+
+	if len(attachments) > 0 {
+		items := []string{}
+		r := strings.NewReplacer("\\", "/", "\r", " ", "\n", " ")
+		for _, att := range attachments {
+			if att.RelativePath == "" {
+				continue
+			}
+			kind := "file"
+			if att.Kind != "" {
+				kind = channelPromptSanitizeMeta(att.Kind, "file")
+			}
+			rel := strings.TrimSpace(r.Replace(att.RelativePath))
+			items = append(items, fmt.Sprintf("%s (%s)", rel, kind))
+		}
+		if len(items) > 0 {
+			sb.WriteString("\n[attachments: ")
+			sb.WriteString(strings.Join(items, ", "))
+			sb.WriteString("]")
+		}
+	}
+
+	return sb.String()
+}
+
+func ChannelPromptEnvelopeTryParse(text string) *ParsedChannelEnvelope {
+	if text == "" || !strings.HasPrefix(text, ChannelPromptHeaderPrefix) {
+		return nil
+	}
+
+	lineEnd := strings.Index(text, "\n")
+	headerLine := text
+	if lineEnd >= 0 {
+		headerLine = text[:lineEnd]
+	}
+	headerLine = strings.TrimRight(headerLine, "\r")
+	if !strings.HasSuffix(headerLine, "]") {
+		return nil
+	}
+
+	inner := headerLine[len(ChannelPromptHeaderPrefix) : len(headerLine)-1]
+	parts := strings.Split(inner, " · ")
+	if len(parts) < 4 {
+		return nil
+	}
+
+	platform := strings.TrimSpace(parts[0])
+	conversation := strings.TrimSpace(parts[1])
+	fromPart := strings.TrimSpace(parts[2])
+	msgPart := strings.TrimSpace(parts[3])
+
+	if !strings.HasPrefix(fromPart, "from ") || !strings.HasPrefix(msgPart, "msg ") {
+		return nil
+	}
+
+	fromRest := strings.TrimSpace(fromPart[len("from "):])
+	isOwner := false
+	senderName := ""
+	if strings.HasSuffix(fromRest, " (owner)") {
+		isOwner = true
+		senderName = strings.TrimSpace(fromRest[:len(fromRest)-len(" (owner)")])
+	} else if strings.HasSuffix(fromRest, " (guest, not owner)") {
+		isOwner = false
+		senderName = strings.TrimSpace(fromRest[:len(fromRest)-len(" (guest, not owner)")])
+	} else {
+		return nil
+	}
+
+	messageId := strings.TrimSpace(msgPart[len("msg "):])
+	body := ""
+	if lineEnd >= 0 && lineEnd+1 < len(text) {
+		body = text[(lineEnd + 1):]
+	}
+	// Strip trailing "[attachments: ...]" line from display body since attachment chips render separately.
+	attIdx := strings.LastIndex(body, "\n[attachments: ")
+	if attIdx >= 0 && strings.HasSuffix(strings.TrimRight(body, "\r\n"), "]") {
+		body = body[:attIdx]
+	} else if strings.HasPrefix(body, "[attachments: ") && strings.HasSuffix(strings.TrimRight(body, "\r\n"), "]") {
+		body = ""
+	}
+
+	return &ParsedChannelEnvelope{
+		Platform:     platform,
+		Conversation: conversation,
+		SenderName:   senderName,
+		IsOwner:      isOwner,
+		MessageId:    messageId,
+		Body:         strings.TrimRight(body, "\r\n"),
+	}
+}
