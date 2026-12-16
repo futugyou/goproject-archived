@@ -1,11 +1,13 @@
 package core
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"html"
 	"maps"
 	"math"
+	"math/big"
 	"regexp"
 	"slices"
 	"strconv"
@@ -1717,4 +1719,141 @@ func (c *ChannelPairingManager) TryVerify(
 	}
 
 	return ChannelPairingVerifyResult{Outcome: ChannelPairingVerifySuccess, MatchedRequest: match}
+}
+
+func ChannelPairingGenerateCode() (string, error) {
+	var buf [ChannelPairingCodeLength + 1]byte
+	max := big.NewInt(int64(len(ChannelPairingAlphabet)))
+
+	for i := range ChannelPairingCodeLength {
+		n, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			return "", err
+		}
+		target := i
+		if i >= 4 {
+			target = i + 1
+		}
+		buf[target] = ChannelPairingAlphabet[n.Int64()]
+	}
+	buf[4] = '-'
+	return string(buf[:]), nil
+}
+
+func ChannelPairingPruneExpired(access *ChannelAccess, now time.Time) {
+	access.PendingRequests = slices.DeleteFunc(access.PendingRequests, func(a ChannelPendingRequest) bool {
+		if a.ExpiresAt.Before(now) {
+			return true
+		}
+		return false
+	})
+}
+
+func CreateOrReusePendingRequest(
+	access *ChannelAccess,
+	sender ChannelIdentity,
+	conversationKey,
+	sampleMessage string,
+	now time.Time) *ChannelPendingRequest {
+	ChannelPairingPruneExpired(access, now)
+	var existing *ChannelPendingRequest
+	for _, v := range access.PendingRequests {
+		if v.Sender.Id == sender.Id {
+			existing = &v
+			break
+		}
+	}
+
+	if existing != nil {
+		if sender.Name != "" {
+			existing.Sender.Name = sender.Name
+		}
+		if sender.Handle != "" {
+			existing.Sender.Handle = sender.Handle
+		}
+
+		if conversationKey != "" {
+			existing.ConversationKey = conversationKey
+		}
+		return existing
+	}
+
+	if len(access.PendingRequests) >= ChannelPairingMaxPendingPerChannel {
+		return nil
+	}
+
+	code, err := ChannelPairingGenerateCode()
+	if err != nil {
+		return nil
+	}
+	for {
+		if !slices.ContainsFunc(access.PendingRequests, func(a ChannelPendingRequest) bool {
+			if a.Code == code {
+				return true
+			}
+			return false
+		}) {
+			break
+		}
+		code, err = ChannelPairingGenerateCode()
+		if err != nil {
+			return nil
+		}
+	}
+
+	excerpt := strings.TrimSpace(sampleMessage)
+	if len(excerpt) > 80 {
+		excerpt = excerpt[:80]
+	}
+
+	request := &ChannelPendingRequest{
+		Code: code,
+		Sender: ChannelIdentity{
+			Id:      sender.Id,
+			Name:    sender.Name,
+			Handle:  sender.Handle,
+			AddedAt: now,
+		},
+		ConversationKey: conversationKey,
+		SampleMessage:   excerpt,
+		CreatedAt:       now,
+		ExpiresAt:       now.Add(ChannelPairingCodeLifetime),
+	}
+	access.PendingRequests = append(access.PendingRequests, *request)
+	return request
+}
+
+func ChannelPairingCreateHostIssuedCode(access *ChannelAccess, now time.Time) *ChannelPendingRequest {
+	ChannelPairingPruneExpired(access, now)
+	for len(access.PendingRequests) >= ChannelPairingMaxPendingPerChannel {
+		access.PendingRequests = slices.Delete(access.PendingRequests, 0, 1)
+	}
+
+	code, err := ChannelPairingGenerateCode()
+	if err != nil {
+		return nil
+	}
+	for {
+		if !slices.ContainsFunc(access.PendingRequests, func(a ChannelPendingRequest) bool {
+			if a.Code == code {
+				return true
+			}
+			return false
+		}) {
+			break
+		}
+		code, err = ChannelPairingGenerateCode()
+		if err != nil {
+			return nil
+		}
+	}
+
+	request := &ChannelPendingRequest{
+		Code:      code,
+		Sender:    ChannelIdentity{Name: "Pending pairing", AddedAt: now},
+		CreatedAt: now,
+		ExpiresAt: now.Add(ChannelPairingCodeLifetime),
+	}
+	access.PendingRequests = append(access.PendingRequests, *request)
+	return request
 }
