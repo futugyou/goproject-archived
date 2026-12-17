@@ -1,10 +1,16 @@
 package core
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type AccountMode string
@@ -1039,4 +1045,964 @@ type ProviderImportItem struct {
 	TargetHost           string
 	Models               []ManagedModelSpec
 	PinAgents            []string
+}
+
+const ProviderImportLinkScheme string = "octopus"
+const ProviderImportLinkHost string = "provider"
+const ProviderImportLinkPath string = "/import"
+const ProviderImportLinkCurrentVersion int = 1
+const ProviderImportLinkMaxUriLength int = 32 * 1024
+const ProviderImportLinkMaxDecompressedBytes int = 64 * 1024
+const ProviderImportLinkMaxProviders int = 10
+const ProviderImportLinkMaxModelsPerProvider int = 200
+const ProviderImportLinkMaxHeaders int = 16
+const ProviderImportLinkMaxNameLength int = 128
+const ProviderImportLinkMaxExternalIdLength int = 128
+
+var ForbiddenHeaders = map[string]struct{}{
+	"Host":                {},
+	"Content-Length":      {},
+	"Transfer-Encoding":   {},
+	"Connection":          {},
+	"Keep-Alive":          {},
+	"Proxy-Authenticate":  {},
+	"Proxy-Authorization": {},
+	"TE":                  {},
+	"Trailer":             {},
+	"Upgrade":             {},
+}
+
+var FanOutOrder = []ProviderProtocol{
+	ProviderProtocolAnthropic,
+	ProviderProtocolOpenAIResponses,
+	ProviderProtocolOpenAIChat,
+	ProviderProtocolGemini,
+}
+
+func IsProviderImportUri(uri *url.URL) bool {
+	return uri != nil && strings.EqualFold(uri.Scheme, ProviderImportLinkScheme) && strings.EqualFold(uri.Host, ProviderImportLinkHost) && strings.EqualFold(strings.TrimRight(uri.Path, "/"), ProviderImportLinkPath)
+}
+
+func ParseProviderImportPayload(text string) (*ProviderImportPayload, error) {
+	if text == "" {
+		return nil, errors.New("Empty provider import input.")
+	}
+
+	trimmed := strings.TrimSpace(text)
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		return parseProviderImportJson([]byte(trimmed), nil)
+	}
+
+	if len(trimmed) > ProviderImportLinkMaxUriLength {
+		return nil, fmt.Errorf("Import link exceeds maximum allowed length (%d characters).", ProviderImportLinkMaxUriLength)
+	}
+
+	uri, err := url.Parse(trimmed)
+	if err != nil || !uri.IsAbs() {
+		return nil, fmt.Errorf("Invalid URI or JSON format: %s", trimmed)
+	}
+	return parseProviderImportParse(uri)
+}
+
+func parseProviderImportParse(uri *url.URL) (*ProviderImportPayload, error) {
+	panic("unimplemented")
+}
+
+func parseProviderImportJson(jsonBytes []byte, queryOverrides map[string]string) (*ProviderImportPayload, error) {
+	var rootAny any
+	dec := json.NewDecoder(bytes.NewReader(jsonBytes))
+	dec.UseNumber()
+	if err := dec.Decode(&rootAny); err != nil {
+		return nil, fmt.Errorf("Invalid JSON payload: %w", err)
+	}
+
+	rootObj, ok := rootAny.(map[string]any)
+	if !ok {
+		return nil, errors.New("Provider import JSON root must be an object.")
+	}
+
+	version := ProviderImportLinkCurrentVersion
+	if parsedVersion, found := tryGetInt(rootObj, "version", "v"); found {
+		if parsedVersion < 1 || parsedVersion > ProviderImportLinkCurrentVersion {
+			return nil, fmt.Errorf("Unsupported protocol version v%d.", parsedVersion)
+		}
+		version = parsedVersion
+	}
+
+	var topSourceRaw string
+	if v := getString(rootObj, "source", "from"); v != "" {
+		topSourceRaw = v
+	} else if queryOverrides != nil {
+		topSourceRaw = getFirst(queryOverrides, "source", "from")
+	}
+	topSource := sanitizeSingleLine(topSourceRaw, 64)
+
+	var topHomepageRaw string
+	if v := getString(rootObj, "homepage", "docsUrl"); v != "" {
+		topHomepageRaw = v
+	} else if queryOverrides != nil {
+		topHomepageRaw = getFirst(queryOverrides, "docsUrl", "homepage")
+	}
+	topHomepage := validateOptionalHomepage(topHomepageRaw)
+
+	var queryApiKey, queryBaseUrl, queryName string
+	if queryOverrides != nil {
+		queryApiKey = sanitizeApiKey(getFirst(queryOverrides, "apiKey", "key", "token"))
+		queryBaseUrl = getFirst(queryOverrides, "baseUrl", "endpoint", "url", "host", "apiHost")
+		queryName = decodeDisplayValue(getFirst(queryOverrides, "name", "title", "provider"))
+	}
+
+	var itemObjects []map[string]any
+	if providersVal, exists := tryGetPropertyIgnoreCase(rootObj, "providers"); exists {
+		if providersSlice, isSlice := providersVal.([]any); isSlice {
+			for _, entry := range providersSlice {
+				if entryMap, isMap := entry.(map[string]any); isMap {
+					itemObjects = append(itemObjects, entryMap)
+				}
+			}
+		}
+	} else {
+		// Single-provider JSON object shorthand (also matches Cherry Studio {cherryConfig} payload).
+		itemObjects = append(itemObjects, rootObj)
+	}
+
+	if len(itemObjects) == 0 {
+		return nil, errors.New("No provider entries found in payload.")
+	}
+
+	if len(itemObjects) > ProviderImportLinkMaxProviders {
+		return nil, fmt.Errorf("Payload contains too many providers (max %d).", ProviderImportLinkMaxProviders)
+	}
+
+	items := make([]ProviderImportItem, 0)
+	anyAutoFanOut := false
+
+	for _, entry := range itemObjects {
+		rawBaseUrl := coalesceString(getString(entry, "baseUrl", "endpoint", "url", "apiHost", "host"), queryBaseUrl)
+		rawApiKey := coalesceString(sanitizeApiKey(getString(entry, "apiKey", "key", "token")), queryApiKey)
+		rawName := coalesceString(getString(entry, "name", "title", "provider"), queryName)
+		rawProtocol := getString(entry, "protocol", "protocols", "apiFormat", "type")
+		authEnv := normalizeAuthEnv(getString(entry, "authEnv", "authEnvPreference", "authType"))
+		presetId := sanitizeSingleLine(getString(entry, "preset", "template"), 80)
+		externalId := sanitizeSingleLine(getString(entry, "externalId", "id"), ProviderImportLinkMaxExternalIdLength)
+		isolate := getBool(entry, true, "isolateConfigDir", "isolate")
+		tunnel := getBool(entry, true, "allowRemoteTunnel", "tunnel")
+		autoModeServer := getBool(entry, false, "enableAutoModeServer", "autoModeServer")
+
+		headers, err := parseHeaders(entry)
+		if err != nil {
+			return nil, err
+		}
+
+		models := parseJsonModels(entry)
+		pinAgents := parseJsonStringList(entry, "pinAgents", "pin", 8)
+
+		protocols, isAutoFanOut, err := resolveProtocols(rawProtocol)
+		if err != nil {
+			return nil, err
+		}
+
+		isSingleGeminiOfficial := !isAutoFanOut && len(protocols) == 1 && protocols[0] == ProviderProtocolGeminiOfficialKey
+		var validatedBaseUri *url.URL
+		isInsecureHttp := false
+
+		if !isSingleGeminiOfficial {
+			validatedBaseUri, isInsecureHttp, err = validateEndpointUrl(rawBaseUrl)
+			if err != nil {
+				return nil, err
+			}
+		} else if strings.TrimSpace(rawBaseUrl) != "" {
+			validatedBaseUri, isInsecureHttp, err = validateEndpointUrl(rawBaseUrl)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		baseName := sanitizeSingleLine(rawName, ProviderImportLinkMaxNameLength)
+		if strings.TrimSpace(baseName) == "" {
+			if isSingleGeminiOfficial {
+				baseName = "Google AI Studio"
+			} else if validatedBaseUri != nil && validatedBaseUri.Hostname() != "" {
+				baseName = validatedBaseUri.Hostname()
+			} else {
+				baseName = "Imported Provider"
+			}
+		}
+
+		if isAutoFanOut {
+			anyAutoFanOut = true
+		}
+
+		var fanOutProtocols []ProviderProtocol
+		if isAutoFanOut {
+			fanOutProtocols = FanOutOrder
+		} else {
+			fanOutProtocols = protocols
+		}
+
+		var defaultSelection map[ProviderProtocol]struct{}
+		if isAutoFanOut {
+			defaultSelection = resolveAutoFanOutDefaultSelection(validatedBaseUri)
+		}
+
+		isMulti := len(fanOutProtocols) > 1
+		rawBaseStr := rawBaseUrl
+
+		for _, proto := range fanOutProtocols {
+			var effectiveBaseUrl string
+			if proto == ProviderProtocolGeminiOfficialKey {
+				effectiveBaseUrl = "https://generativelanguage.googleapis.com"
+			} else if isMulti {
+				effectiveBaseUrl = normalizeBaseUrlForProtocol(rawBaseStr, proto, true)
+			} else {
+				effectiveBaseUrl = strings.TrimRight(strings.TrimSpace(rawBaseStr), "/")
+			}
+
+			var targetHost string
+			if u, uErr := url.ParseRequestURI(effectiveBaseUrl); uErr == nil && u.Hostname() != "" {
+				h := u.Hostname()
+				targetHost = h
+			} else if validatedBaseUri != nil && validatedBaseUri.Hostname() != "" {
+				h := validatedBaseUri.Hostname()
+				targetHost = h
+			}
+
+			var itemName string
+			if isMulti {
+				itemName = sanitizeSingleLine(
+					fmt.Sprintf("%s (%s)", baseName, ProviderProtocolDisplayLabel(proto)),
+					ProviderImportLinkMaxNameLength,
+				)
+			} else {
+				itemName = baseName
+			}
+
+			var itemExternalId string
+			if strings.TrimSpace(externalId) != "" {
+				var ext string
+				if isMulti {
+					ext = sanitizeSingleLine(
+						fmt.Sprintf("%s:%s", externalId, ProviderProtocolToConfigName(proto)),
+						ProviderImportLinkMaxExternalIdLength,
+					)
+				} else {
+					ext = externalId
+				}
+				if strings.TrimSpace(ext) != "" {
+					itemExternalId = ext
+				}
+			}
+
+			var authEnvPref string
+			if proto == ProviderProtocolAnthropic {
+				if strings.TrimSpace(authEnv) != "" {
+					authEnvPref = authEnv
+				} else {
+					authEnvPref = "ANTHROPIC_AUTH_TOKEN"
+				}
+			}
+
+			copiedHeaders := make(map[string]string, len(headers))
+			for k, v := range headers {
+				copiedHeaders[k] = v
+			}
+
+			selectedByDefault := true
+			if defaultSelection != nil {
+				_, selectedByDefault = defaultSelection[proto]
+			}
+
+			items = append(items, ProviderImportItem{
+				ExternalId:           itemExternalId,
+				Name:                 itemName,
+				Protocol:             proto,
+				BaseUrl:              effectiveBaseUrl,
+				ApiKey:               rawApiKey,
+				AuthEnvPreference:    authEnvPref,
+				Headers:              copiedHeaders,
+				IsolateConfigDir:     isolate,
+				AllowRemoteTunnel:    tunnel,
+				EnableAutoModeServer: proto == ProviderProtocolAnthropic && autoModeServer,
+				PresetId:             presetId,
+				SelectedByDefault:    selectedByDefault,
+				IsInsecureHttp:       proto != ProviderProtocolGeminiOfficialKey && isInsecureHttp,
+				TargetHost:           targetHost,
+				Models:               cloneModels(models),
+				PinAgents:            append([]string(nil), pinAgents...),
+			})
+		}
+	}
+
+	if len(items) == 0 || len(items) > ProviderImportLinkMaxProviders {
+		return nil, fmt.Errorf("Expanded provider count must be between 1 and %d.", ProviderImportLinkMaxProviders)
+	}
+
+	return &ProviderImportPayload{
+		Version:              version,
+		Source:               topSource,
+		HomepageUrl:          topHomepage,
+		IsAutoProtocolFanOut: anyAutoFanOut && len(itemObjects) == 1,
+		Items:                items,
+	}, nil
+}
+
+func decodeDisplayValue(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return ""
+	}
+	cleaned := strings.TrimSpace(strings.ReplaceAll(value, "+", " "))
+	return cleaned
+}
+
+func sanitizeSingleLine(value string, maxLength int) string {
+	if strings.TrimSpace(value) == "" || maxLength <= 0 {
+		return ""
+	}
+	var sb strings.Builder
+	trimmed := strings.TrimSpace(value)
+	count := 0
+	for _, ch := range trimmed {
+		if unicode.IsControl(ch) {
+			continue
+		}
+		sb.WriteRune(ch)
+		count++
+		if count >= maxLength {
+			break
+		}
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+func getFirst(m map[string]string, keys ...string) string {
+	for _, k := range keys {
+		if val, ok := m[k]; ok && strings.TrimSpace(val) != "" {
+			v := val
+			return v
+		}
+	}
+	return ""
+}
+
+func getString(obj map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if el, ok := tryGetPropertyIgnoreCase(obj, k); ok {
+			if s, isStr := el.(string); isStr && strings.TrimSpace(s) != "" {
+				v := s
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func tryGetInt(obj map[string]any, keys ...string) (int, bool) {
+	for _, k := range keys {
+		if el, ok := tryGetPropertyIgnoreCase(obj, k); ok {
+			switch v := el.(type) {
+			case json.Number:
+				if i64, err := v.Int64(); err == nil {
+					return int(i64), true
+				}
+			case float64:
+				return int(v), true
+			case int:
+				return v, true
+			case int64:
+				return int(v), true
+			case string:
+				var parsed int
+				if _, err := fmt.Sscanf(strings.TrimSpace(v), "%d", &parsed); err == nil {
+					return parsed, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func getBool(obj map[string]any, defaultValue bool, keys ...string) bool {
+	for _, k := range keys {
+		if el, ok := tryGetPropertyIgnoreCase(obj, k); ok {
+			switch v := el.(type) {
+			case bool:
+				return v
+			case string:
+				return parseBool(&v, defaultValue)
+			case json.Number:
+				if i64, err := v.Int64(); err == nil {
+					return i64 != 0
+				}
+			case float64:
+				return v != 0
+			case int:
+				return v != 0
+			}
+		}
+	}
+	return defaultValue
+}
+
+func parseJsonStringList(obj map[string]any, primaryKey, fallbackKey string, maxCount int) []string {
+	list := make([]string, 0)
+	el, ok := tryGetPropertyIgnoreCase(obj, primaryKey)
+	if !ok {
+		el, ok = tryGetPropertyIgnoreCase(obj, fallbackKey)
+	}
+	if !ok || maxCount <= 0 {
+		return list
+	}
+
+	if s, isStr := el.(string); isStr {
+		return parseCsv(s, maxCount)
+	}
+
+	if arr, isArr := el.([]any); isArr {
+		seen := make(map[string]struct{})
+		for _, item := range arr {
+			if len(list) >= maxCount {
+				break
+			}
+			s, isStr := item.(string)
+			if !isStr {
+				continue
+			}
+			val := sanitizeSingleLine(s, 80)
+			lowerKey := strings.ToLower(val)
+			if strings.TrimSpace(val) != "" {
+				if _, exists := seen[lowerKey]; !exists {
+					seen[lowerKey] = struct{}{}
+					list = append(list, val)
+				}
+			}
+		}
+	}
+	return list
+}
+
+func tryGetPropertyIgnoreCase(obj map[string]any, name string) (any, bool) {
+	if val, ok := obj[name]; ok {
+		return val, true
+	}
+	for k, val := range obj {
+		if strings.EqualFold(k, name) {
+			return val, true
+		}
+	}
+	return nil, false
+}
+
+func parseBool(raw *string, defaultValue bool) bool {
+	if raw == nil || strings.TrimSpace(*raw) == "" {
+		return defaultValue
+	}
+	switch strings.ToLower(strings.TrimSpace(*raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return defaultValue
+	}
+}
+
+func parseCsv(raw string, maxCount int) []string {
+	list := make([]string, 0)
+	if strings.TrimSpace(raw) == "" || maxCount <= 0 {
+		return list
+	}
+	seen := make(map[string]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		if len(list) >= maxCount {
+			break
+		}
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		clean := sanitizeSingleLine(trimmed, 160)
+		if strings.TrimSpace(clean) != "" {
+			if _, exists := seen[clean]; !exists {
+				seen[clean] = struct{}{}
+				list = append(list, clean)
+			}
+		}
+	}
+	return list
+}
+
+func sanitizeApiKey(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	trimmed := strings.TrimSpace(raw)
+	if containsControlChars(trimmed) {
+		return ""
+	}
+	return trimmed
+}
+
+func containsControlChars(value string) bool {
+	for _, ch := range value {
+		if unicode.IsControl(ch) {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneModels(models []ManagedModelSpec) []ManagedModelSpec {
+	if len(models) == 0 {
+		return nil
+	}
+	out := make([]ManagedModelSpec, len(models))
+	for i, m := range models {
+		var efforts []string
+		if len(m.SupportedEfforts) > 0 {
+			efforts = append([]string(nil), m.SupportedEfforts...)
+		}
+		out[i] = ManagedModelSpec{
+			Id:               m.Id,
+			DisplayName:      m.DisplayName,
+			Enabled:          m.Enabled,
+			Tier:             m.Tier,
+			SupportedEfforts: efforts,
+			ContextWindow:    m.ContextWindow,
+		}
+	}
+	return out
+}
+
+func validateOptionalHomepage(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	trimmed := strings.TrimSpace(raw)
+	if containsControlChars(trimmed) {
+		return ""
+	}
+	u, err := url.ParseRequestURI(trimmed)
+	if err == nil && strings.EqualFold(u.Scheme, "https") && u.User == nil {
+		abs := u.String()
+		return abs
+	}
+	return ""
+}
+
+func coalesceString(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	if strings.TrimSpace(b) != "" {
+		return b
+	}
+	return ""
+}
+
+func normalizeAuthEnv(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "anthropic_api_key", "apikey", "api_key", "api-key":
+		return "ANTHROPIC_API_KEY"
+	case "anthropic_auth_token", "token", "auth_token", "auth-token":
+		return "ANTHROPIC_AUTH_TOKEN"
+	default:
+		return ""
+	}
+}
+
+func parseHeaders(entry map[string]any) (map[string]string, error) {
+	headers := make(map[string]string)
+
+	headersVal, ok := tryGetPropertyIgnoreCase(entry, "headers")
+	if !ok {
+		return headers, nil
+	}
+	headersObj, isObj := headersVal.(map[string]any)
+	if !isObj {
+		return headers, nil
+	}
+
+	for rawKey, rawVal := range headersObj {
+		if len(headers) >= ProviderImportLinkMaxHeaders {
+			return nil, fmt.Errorf("Too many custom headers (max %d).", ProviderImportLinkMaxHeaders)
+		}
+
+		key := strings.TrimSpace(rawKey)
+		if key == "" || containsControlChars(key) {
+			return nil, errors.New("Custom header name is invalid.")
+		}
+		if _, forbidden := ForbiddenHeaders[key]; forbidden {
+			return nil, fmt.Errorf("Custom header '%s' is not allowed.", key)
+		}
+
+		var val string
+		switch v := rawVal.(type) {
+		case string:
+			val = v
+		case nil:
+			val = ""
+		default:
+			b, err := json.Marshal(v)
+			if err != nil {
+				val = fmt.Sprint(v)
+			} else {
+				val = string(b)
+			}
+		}
+
+		if containsControlChars(val) {
+			return nil, fmt.Errorf("Custom header '%s' contains invalid control characters.", key)
+		}
+
+		headers[key] = strings.TrimSpace(val)
+	}
+
+	return headers, nil
+}
+
+func parseJsonModels(entry map[string]any) []ManagedModelSpec {
+	result := make([]ManagedModelSpec, 0)
+	seen := make(map[string]struct{})
+
+	if modelsVal, ok := tryGetPropertyIgnoreCase(entry, "models"); ok {
+		if s, isStr := modelsVal.(string); isStr {
+			for _, id := range parseCsv(s, ProviderImportLinkMaxModelsPerProvider) {
+				if _, exists := seen[id]; !exists {
+					seen[id] = struct{}{}
+					result = append(result, ManagedModelSpec{
+						Id:      id,
+						Enabled: true,
+					})
+				}
+			}
+		} else if arr, isArr := modelsVal.([]any); isArr {
+			for _, item := range arr {
+				if len(result) >= ProviderImportLinkMaxModelsPerProvider {
+					break
+				}
+
+				if itemStr, isItemStr := item.(string); isItemStr {
+					id := sanitizeSingleLine(itemStr, 160)
+					if id != "" {
+						if _, exists := seen[id]; !exists {
+							seen[id] = struct{}{}
+							result = append(result, ManagedModelSpec{
+								Id:      id,
+								Enabled: true,
+							})
+						}
+					}
+				} else if itemObj, isItemObj := item.(map[string]any); isItemObj {
+					id := sanitizeSingleLine(getStringVal(itemObj, "id", "model"), 160)
+					if id == "" {
+						continue
+					}
+					if _, exists := seen[id]; exists {
+						continue
+					}
+					seen[id] = struct{}{}
+
+					displayName := sanitizeSingleLine(getStringVal(itemObj, "displayName", "name"), 160)
+					enabled := getBool(itemObj, true, "enabled")
+					tier := parseTier(getStringVal(itemObj, "tier"))
+
+					rawEfforts := parseJsonStringList(itemObj, "efforts", "supportedEfforts", 8)
+					effortSeen := make(map[string]struct{}, len(rawEfforts))
+					efforts := make([]string, 0, len(rawEfforts))
+					for _, e := range rawEfforts {
+						lower := strings.ToLower(e)
+						if _, exists := effortSeen[lower]; !exists {
+							effortSeen[lower] = struct{}{}
+							efforts = append(efforts, lower)
+						}
+					}
+
+					var contextWindow int
+					if cw, found := tryGetInt(itemObj, "contextWindow"); found && cw > 0 {
+						contextWindow = cw
+					}
+
+					var effortsSlice []string
+					if len(efforts) > 0 {
+						effortsSlice = efforts
+					}
+
+					result = append(result, ManagedModelSpec{
+						Id:               id,
+						DisplayName:      displayName,
+						Enabled:          enabled,
+						Tier:             tier,
+						SupportedEfforts: effortsSlice,
+						ContextWindow:    contextWindow,
+					})
+				}
+			}
+		}
+	}
+
+	singleModel := sanitizeSingleLine(getStringVal(entry, "model"), 160)
+	if singleModel != "" && len(result) < ProviderImportLinkMaxModelsPerProvider {
+		if _, exists := seen[singleModel]; !exists {
+			seen[singleModel] = struct{}{}
+			result = append(result, ManagedModelSpec{
+				Id:      singleModel,
+				Enabled: true,
+			})
+		}
+	}
+
+	applyTierShortcut(&result, seen, sanitizeSingleLine(getStringVal(entry, "opus", "flagshipModel", "flagship"), 160), ModelSlotTierFlagship)
+	applyTierShortcut(&result, seen, sanitizeSingleLine(getStringVal(entry, "sonnet", "balancedModel", "balanced"), 160), ModelSlotTierBalanced)
+	applyTierShortcut(&result, seen, sanitizeSingleLine(getStringVal(entry, "haiku", "fastModel", "fast"), 160), ModelSlotTierFast)
+
+	return result
+}
+
+func resolveProtocols(rawProtocol string) ([]ProviderProtocol, bool, error) {
+	protocols := make([]ProviderProtocol, 0)
+	isAutoFanOut := false
+
+	if strings.TrimSpace(rawProtocol) == "" {
+		isAutoFanOut = true
+		return protocols, isAutoFanOut, nil
+	}
+
+	trimmed := strings.TrimSpace(rawProtocol)
+	if strings.EqualFold(trimmed, "auto") {
+		isAutoFanOut = true
+		return protocols, isAutoFanOut, nil
+	}
+
+	if strings.EqualFold(trimmed, "all") {
+		protocols = append(protocols, FanOutOrder...)
+		return protocols, isAutoFanOut, nil
+	}
+
+	seen := make(map[ProviderProtocol]struct{})
+	for _, part := range strings.Split(trimmed, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if strings.EqualFold(p, "auto") {
+			isAutoFanOut = true
+			return protocols, isAutoFanOut, nil
+		}
+		if strings.EqualFold(p, "all") {
+			for _, fanProto := range FanOutOrder {
+				if _, exists := seen[fanProto]; !exists {
+					seen[fanProto] = struct{}{}
+					protocols = append(protocols, fanProto)
+				}
+			}
+			continue
+		}
+
+		parsed, ok := TryParseProtocolToken(p)
+		if !ok {
+			return nil, false, fmt.Errorf("Unsupported protocol '%s'.", p)
+		}
+		if _, exists := seen[parsed]; !exists {
+			seen[parsed] = struct{}{}
+			protocols = append(protocols, parsed)
+		}
+	}
+
+	if len(protocols) == 0 {
+		isAutoFanOut = true
+	}
+	return protocols, isAutoFanOut, nil
+}
+
+func validateEndpointUrl(rawUrl string) (*url.URL, bool, error) {
+	if strings.TrimSpace(rawUrl) == "" {
+		return nil, false, errors.New("Missing baseUrl.")
+	}
+
+	trimmed := strings.TrimSpace(rawUrl)
+	if containsControlChars(trimmed) {
+		return nil, false, errors.New("baseUrl contains invalid control characters.")
+	}
+
+	parsed, err := url.ParseRequestURI(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return nil, false, errors.New("baseUrl must be a valid absolute URL (e.g. https://api.example.com).")
+	}
+
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return nil, false, fmt.Errorf("Unsupported URL scheme '%s'. Only https:// and http:// are allowed.", parsed.Scheme)
+	}
+
+	if parsed.User != nil {
+		return nil, false, errors.New("baseUrl must not contain embedded userinfo credentials.")
+	}
+
+	host := parsed.Hostname()
+	if strings.TrimSpace(host) == "" {
+		return nil, false, errors.New("baseUrl is missing a valid host.")
+	}
+
+	isLoopback := isLoopbackHost(host)
+	isInsecureHttp := scheme == "http" && !isLoopback
+	return parsed, isInsecureHttp, nil
+}
+
+func resolveAutoFanOutDefaultSelection(baseUri *url.URL) map[ProviderProtocol]struct{} {
+	if baseUri != nil {
+		path := strings.ToLower(strings.TrimRight(baseUri.EscapedPath(), "/"))
+		if strings.HasSuffix(path, "/anthropic") || strings.Contains(path, "/anthropic/") {
+			return map[ProviderProtocol]struct{}{
+				ProviderProtocolAnthropic: {},
+			}
+		}
+		if strings.Contains(path, "compatible-mode") || strings.HasSuffix(path, "/api/v1") {
+			return map[ProviderProtocol]struct{}{
+				ProviderProtocolOpenAIChat: {},
+			}
+		}
+		if strings.Contains(strings.ToLower(baseUri.Hostname()), "generativelanguage.googleapis.com") {
+			return map[ProviderProtocol]struct{}{
+				ProviderProtocolGemini: {},
+			}
+		}
+	}
+
+	// Default multi-protocol fan-out covers flagship coding agents (Claude Code + Codex CLI).
+	return map[ProviderProtocol]struct{}{
+		ProviderProtocolAnthropic:       {},
+		ProviderProtocolOpenAIResponses: {},
+	}
+}
+
+func normalizeBaseUrlForProtocol(rawBaseUrl string, protocol ProviderProtocol, isMultiProtocolFanOut bool) string {
+	if protocol == ProviderProtocolGeminiOfficialKey {
+		return "https://generativelanguage.googleapis.com"
+	}
+
+	trimmed := strings.TrimRight(strings.TrimSpace(rawBaseUrl), "/")
+	if trimmed == "" {
+		return trimmed
+	}
+
+	parsed, err := url.ParseRequestURI(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return trimmed
+	}
+
+	path := strings.TrimRight(parsed.EscapedPath(), "/")
+	if protocol == ProviderProtocolOpenAIResponses || protocol == ProviderProtocolOpenAIChat {
+		if path == "" {
+			return trimmed + "/v1"
+		}
+		return trimmed
+	}
+
+	if protocol == ProviderProtocolAnthropic || protocol == ProviderProtocolGemini {
+		authority := parsed.Scheme + "://" + parsed.Host
+		if strings.EqualFold(path, "/v1") {
+			return authority
+		}
+		if isMultiProtocolFanOut && strings.HasSuffix(strings.ToLower(path), "/v1") && len(path) > 3 {
+			strippedPath := path[:len(path)-3]
+			return authority + strippedPath
+		}
+		return trimmed
+	}
+
+	return trimmed
+}
+
+func getStringVal(obj map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if el, ok := tryGetPropertyIgnoreCase(obj, k); ok {
+			if s, isStr := el.(string); isStr && strings.TrimSpace(s) != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+func parseTier(raw string) ModelSlotTier {
+	if strings.TrimSpace(raw) == "" {
+		return ModelSlotTierNone
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "flagship", "opus":
+		return ModelSlotTierFlagship
+	case "balanced", "sonnet":
+		return ModelSlotTierBalanced
+	case "fast", "haiku":
+		return ModelSlotTierFast
+	default:
+		return ModelSlotTierNone
+	}
+}
+
+func applyTierShortcut(
+	list *[]ManagedModelSpec,
+	seen map[string]struct{},
+	modelId string,
+	tier ModelSlotTier,
+) {
+	if strings.TrimSpace(modelId) == "" {
+		return
+	}
+
+	items := *list
+	for i := range items {
+		if items[i].Id == modelId {
+			items[i].Tier = tier
+			items[i].Enabled = true
+			return
+		}
+	}
+
+	if len(items) < ProviderImportLinkMaxModelsPerProvider {
+		if _, exists := seen[modelId]; !exists {
+			seen[modelId] = struct{}{}
+			*list = append(items, ManagedModelSpec{
+				Id:      modelId,
+				Enabled: true,
+				Tier:    tier,
+			})
+		}
+	}
+}
+
+func TryParseProtocolToken(raw string) (ProviderProtocol, bool) {
+	if strings.TrimSpace(raw) == "" {
+		return ProviderProtocolAnthropic, false
+	}
+
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	normalized = strings.ReplaceAll(normalized, "_", "")
+	normalized = strings.ReplaceAll(normalized, "-", "")
+
+	switch normalized {
+	case "anthropic", "claude", "anthropicmessages":
+		return ProviderProtocolAnthropic, true
+	case "openairesponses", "responses", "codex":
+		return ProviderProtocolOpenAIResponses, true
+	case "openaichat", "openai", "chat", "openaicompatible", "openaicompletions":
+		return ProviderProtocolOpenAIChat, true
+	case "gemini", "gemininative", "google":
+		return ProviderProtocolGemini, true
+	case "geminiofficialkey", "geminiofficial", "aistudio":
+		return ProviderProtocolGeminiOfficialKey, true
+	default:
+		return ProviderProtocolAnthropic, false
+	}
 }
