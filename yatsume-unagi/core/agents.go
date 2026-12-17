@@ -2,12 +2,16 @@ package core
 
 import (
 	"bytes"
+	"compress/gzip"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -1104,10 +1108,6 @@ func ParseProviderImportPayload(text string) (*ProviderImportPayload, error) {
 	return parseProviderImportParse(uri)
 }
 
-func parseProviderImportParse(uri *url.URL) (*ProviderImportPayload, error) {
-	panic("unimplemented")
-}
-
 func parseProviderImportJson(jsonBytes []byte, queryOverrides map[string]string) (*ProviderImportPayload, error) {
 	var rootAny any
 	dec := json.NewDecoder(bytes.NewReader(jsonBytes))
@@ -1428,7 +1428,7 @@ func getBool(obj map[string]any, defaultValue bool, keys ...string) bool {
 			case bool:
 				return v
 			case string:
-				return parseBool(&v, defaultValue)
+				return parseBool(v, defaultValue)
 			case json.Number:
 				if i64, err := v.Int64(); err == nil {
 					return i64 != 0
@@ -1492,11 +1492,11 @@ func tryGetPropertyIgnoreCase(obj map[string]any, name string) (any, bool) {
 	return nil, false
 }
 
-func parseBool(raw *string, defaultValue bool) bool {
-	if raw == nil || strings.TrimSpace(*raw) == "" {
+func parseBool(raw string, defaultValue bool) bool {
+	if strings.TrimSpace(raw) == "" {
 		return defaultValue
 	}
-	switch strings.ToLower(strings.TrimSpace(*raw)) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "1", "true", "yes", "on":
 		return true
 	case "0", "false", "no", "off":
@@ -1761,6 +1761,24 @@ func parseJsonModels(entry map[string]any) []ManagedModelSpec {
 	return result
 }
 
+func buildModelsFromCsvAndTiers(rawModels, opusModel, sonnetModel, haikuModel string) []ManagedModelSpec {
+	result := []ManagedModelSpec{}
+	seen := make(map[string]struct{})
+	for _, id := range parseCsv(rawModels, ProviderImportLinkMaxModelsPerProvider) {
+		if _, exists := seen[id]; !exists {
+			seen[id] = struct{}{}
+			result = append(result, ManagedModelSpec{
+				Id:      id,
+				Enabled: true,
+			})
+		}
+	}
+	applyTierShortcut(&result, seen, opusModel, ModelSlotTierFlagship)
+	applyTierShortcut(&result, seen, sonnetModel, ModelSlotTierBalanced)
+	applyTierShortcut(&result, seen, haikuModel, ModelSlotTierFast)
+	return result
+}
+
 func resolveProtocols(rawProtocol string) ([]ProviderProtocol, bool, error) {
 	protocols := make([]ProviderProtocol, 0)
 	isAutoFanOut := false
@@ -2005,4 +2023,293 @@ func TryParseProtocolToken(raw string) (ProviderProtocol, bool) {
 	default:
 		return ProviderProtocolAnthropic, false
 	}
+}
+
+func parseProviderImportParse(uri *url.URL) (*ProviderImportPayload, error) {
+	if !IsProviderImportUri(uri) {
+		return nil, errors.New("Not an octopus://provider/import link.")
+	}
+
+	rawURI := uri.String()
+	if len(rawURI) > ProviderImportLinkMaxUriLength {
+		return nil, fmt.Errorf("Import link exceeds maximum allowed length (%d characters).", ProviderImportLinkMaxUriLength)
+	}
+
+	query := parseQuery(uri.RawQuery)
+
+	// Version check (default 1; reject higher major versions so we never misinterpret breaking changes).
+	rawVersion := getFirst(query, "v", "version")
+	version := ProviderImportLinkCurrentVersion
+	if strings.TrimSpace(rawVersion) != "" {
+		parsedVersion, err := strconv.Atoi(strings.TrimSpace(rawVersion))
+		if err != nil || parsedVersion < 1 {
+			return nil, fmt.Errorf("Invalid protocol version '%s'.", rawVersion)
+		}
+		if parsedVersion > ProviderImportLinkCurrentVersion {
+			return nil, fmt.Errorf("Unsupported protocol version v%d. Please update Octopus.", parsedVersion)
+		}
+		version = parsedVersion
+	}
+
+	encodedData := getFirst(query, "data")
+	if strings.TrimSpace(encodedData) != "" {
+		jsonBytes, err := tryDecodePayloadBytes(encodedData)
+		if err != nil {
+			return nil, err
+		}
+		return parseProviderImportJson(jsonBytes, query)
+	}
+
+	cherryEncoded := getFirst(query, "cherry", "cherryConfig")
+	if strings.TrimSpace(cherryEncoded) != "" {
+		jsonBytes, err := tryDecodePayloadBytes(cherryEncoded)
+		if err != nil {
+			return nil, err
+		}
+		return parseProviderImportJson(jsonBytes, query)
+	}
+
+	return tryParseFlatQuery(query, version)
+}
+
+func parseQuery(rawQuery string) map[string]string {
+	// Lookup helper getFirst checks keys case-insensitively; storing lowercased keys
+	// preserves first-seen precedence while keeping O(1) lookup.
+	m := make(map[string]string)
+	if rawQuery == "" {
+		return m
+	}
+
+	trimmed := strings.TrimPrefix(rawQuery, "?")
+	for _, pair := range strings.Split(trimmed, "&") {
+		if pair == "" {
+			continue
+		}
+		eq := strings.IndexByte(pair, '=')
+		if eq <= 0 {
+			continue
+		}
+
+		// Preserve '+' literally so Base64 / API tokens are never corrupted into spaces.
+		key := safeUnescape(pair[:eq])
+		val := safeUnescape(pair[eq+1:])
+		if key == "" {
+			continue
+		}
+
+		lowerKey := strings.ToLower(key)
+		if _, exists := m[lowerKey]; !exists {
+			m[lowerKey] = val
+		}
+	}
+	return m
+}
+
+func safeUnescape(s string) string {
+	// Replace '+' with "%2B" first so url.QueryUnescape does not convert '+' into space.
+	plusProtected := strings.ReplaceAll(s, "+", "%2B")
+	unescaped, err := url.QueryUnescape(plusProtected)
+	if err != nil {
+		return s
+	}
+	return unescaped
+}
+
+func fromBase64Flexible(input string) ([]byte, error) {
+	// Normalize URL-safe Base64 ('-' ' ' '_') to standard Base64 ('+' and '/').
+	normalized := strings.NewReplacer("-", "+", "_", "/", " ", "+").Replace(input)
+	if mod := len(normalized) % 4; mod != 0 {
+		normalized += strings.Repeat("=", 4-mod)
+	}
+	return base64.StdEncoding.DecodeString(normalized)
+}
+
+func tryDecodePayloadBytes(encoded string) ([]byte, error) {
+	trimmed := strings.TrimSpace(encoded)
+	if len(trimmed) > ProviderImportLinkMaxUriLength {
+		return nil, errors.New("Encoded payload exceeds maximum allowed size.")
+	}
+
+	raw, err := fromBase64Flexible(trimmed)
+	if err != nil {
+		return nil, errors.New("Payload is not valid Base64/Base64Url.")
+	}
+
+	if len(raw) == 0 {
+		return nil, errors.New("Payload is empty.")
+	}
+
+	// Detect GZip magic bytes (0x1F 0x8B) and stream-decompress with strict cap against zip bombs.
+	if len(raw) >= 2 && raw[0] == 0x1F && raw[1] == 0x8B {
+		gzReader, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, fmt.Errorf("Invalid GZip payload: %w", err)
+		}
+		defer gzReader.Close()
+
+		var out bytes.Buffer
+		buf := make([]byte, 4096)
+		for {
+			n, readErr := gzReader.Read(buf)
+			if n > 0 {
+				if int64(out.Len()+n) > int64(ProviderImportLinkMaxDecompressedBytes) {
+					return nil, fmt.Errorf("Decompressed payload exceeds safety limit (%d bytes).", ProviderImportLinkMaxDecompressedBytes)
+				}
+				out.Write(buf[:n])
+			}
+			if readErr == io.EOF {
+				break
+			}
+			if readErr != nil {
+				return nil, fmt.Errorf("Invalid GZip payload: %w", readErr)
+			}
+		}
+		return out.Bytes(), nil
+	}
+
+	if len(raw) > ProviderImportLinkMaxDecompressedBytes {
+		return nil, fmt.Errorf("Decoded payload exceeds safety limit (%d bytes).", ProviderImportLinkMaxDecompressedBytes)
+	}
+
+	return raw, nil
+}
+
+func tryParseFlatQuery(query map[string]string, version int) (*ProviderImportPayload, error) {
+	rawBaseUrl := getFirst(query, "baseUrl", "endpoint", "url", "host", "apiHost")
+	rawApiKey := sanitizeApiKey(getFirst(query, "apiKey", "key", "token"))
+	rawName := decodeDisplayValue(getFirst(query, "name", "title", "provider"))
+	rawProtocol := getFirst(query, "protocol", "protocols", "apiFormat", "type")
+	rawModels := getFirst(query, "models", "model")
+	opusModel := sanitizeSingleLine(getFirst(query, "opus", "flagshipModel", "flagship"), 160)
+	sonnetModel := sanitizeSingleLine(getFirst(query, "sonnet", "balancedModel", "balanced"), 160)
+	haikuModel := sanitizeSingleLine(getFirst(query, "haiku", "fastModel", "fast"), 160)
+	authEnv := normalizeAuthEnv(getFirst(query, "authEnv", "authType"))
+	presetId := sanitizeSingleLine(getFirst(query, "preset", "template"), 80)
+	isolate := parseBool(getFirst(query, "isolate", "isolateConfigDir"), true)
+	tunnel := parseBool(getFirst(query, "tunnel", "allowRemoteTunnel"), true)
+	autoModeServer := parseBool(getFirst(query, "autoModeServer", "enableAutoModeServer"), false)
+	pinAgents := parseCsv(getFirst(query, "pin", "pinAgents"), 8)
+	externalId := sanitizeSingleLine(getFirst(query, "externalId", "id"), ProviderImportLinkMaxExternalIdLength)
+	source := sanitizeSingleLine(getFirst(query, "source", "from"), 64)
+	homepage := validateOptionalHomepage(getFirst(query, "docsUrl", "homepage"))
+
+	protocols, isAutoFanOut, err := resolveProtocols(rawProtocol)
+	if err != nil {
+		return nil, err
+	}
+
+	baseModels := buildModelsFromCsvAndTiers(rawModels, opusModel, sonnetModel, haikuModel)
+	if len(baseModels) > ProviderImportLinkMaxModelsPerProvider {
+		baseModels = baseModels[:ProviderImportLinkMaxModelsPerProvider]
+	}
+
+	isSingleGeminiOfficial := !isAutoFanOut && len(protocols) == 1 && protocols[0] == ProviderProtocolGeminiOfficialKey
+
+	var validatedBaseUri *url.URL
+	var isInsecureHttp bool
+	if !isSingleGeminiOfficial || strings.TrimSpace(rawBaseUrl) != "" {
+		validatedBaseUri, isInsecureHttp, err = validateEndpointUrl(rawBaseUrl)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	baseName := sanitizeSingleLine(rawName, ProviderImportLinkMaxNameLength)
+	if strings.TrimSpace(baseName) == "" {
+		if isSingleGeminiOfficial {
+			baseName = "Google AI Studio"
+		} else if validatedBaseUri != nil && validatedBaseUri.Host != "" {
+			baseName = validatedBaseUri.Host
+		} else {
+			baseName = "Imported Provider"
+		}
+	}
+
+	var fanOutProtocols []ProviderProtocol
+	if isAutoFanOut {
+		fanOutProtocols = FanOutOrder
+	} else {
+		fanOutProtocols = protocols
+	}
+
+	var defaultSelection map[ProviderProtocol]struct{}
+	if isAutoFanOut {
+		defaultSelection = resolveAutoFanOutDefaultSelection(validatedBaseUri)
+	}
+	isMulti := len(fanOutProtocols) > 1
+
+	items := make([]ProviderImportItem, 0, len(fanOutProtocols))
+	for _, proto := range fanOutProtocols {
+		var effectiveBaseUrl string
+		if proto == ProviderProtocolGeminiOfficialKey {
+			effectiveBaseUrl = "https://generativelanguage.googleapis.com"
+		} else {
+			effectiveBaseUrl = normalizeBaseUrlForProtocol(rawBaseUrl, proto, isMulti)
+		}
+
+		var targetHost string
+		if parsedEffective, parseErr := url.Parse(effectiveBaseUrl); parseErr == nil && parsedEffective.Host != "" {
+			targetHost = parsedEffective.Host
+		} else if validatedBaseUri != nil {
+			targetHost = validatedBaseUri.Host
+		}
+
+		itemName := baseName
+		if isMulti {
+			itemName = sanitizeSingleLine(fmt.Sprintf("%s (%s)", baseName, ProviderProtocolDisplayLabel(proto)), ProviderImportLinkMaxNameLength)
+		}
+
+		var itemExternalId string
+		if strings.TrimSpace(externalId) != "" {
+			if isMulti {
+				itemExternalId = sanitizeSingleLine(fmt.Sprintf("%s:%s", externalId, ProviderProtocolToConfigName(proto)), ProviderImportLinkMaxExternalIdLength)
+			} else {
+				itemExternalId = externalId
+			}
+		}
+
+		var authEnvPref string
+		if proto == ProviderProtocolAnthropic {
+			if authEnv != "" {
+				authEnvPref = authEnv
+			} else {
+				authEnvPref = "ANTHROPIC_AUTH_TOKEN"
+			}
+		}
+
+		selectedByDefault := true
+		if defaultSelection != nil {
+			_, selectedByDefault = defaultSelection[proto]
+		}
+
+		items = append(items, ProviderImportItem{
+			ExternalId:           itemExternalId,
+			Name:                 itemName,
+			Protocol:             proto,
+			BaseUrl:              effectiveBaseUrl,
+			ApiKey:               rawApiKey,
+			AuthEnvPreference:    authEnvPref,
+			IsolateConfigDir:     isolate,
+			AllowRemoteTunnel:    tunnel,
+			EnableAutoModeServer: proto == ProviderProtocolAnthropic && autoModeServer,
+			PresetId:             presetId,
+			SelectedByDefault:    selectedByDefault,
+			IsInsecureHttp:       proto != ProviderProtocolGeminiOfficialKey && isInsecureHttp,
+			TargetHost:           targetHost,
+			Models:               cloneModels(baseModels),
+			PinAgents:            append([]string(nil), pinAgents...),
+		})
+	}
+
+	if len(items) == 0 || len(items) > ProviderImportLinkMaxProviders {
+		return nil, fmt.Errorf("Provider count must be between 1 and %d.", ProviderImportLinkMaxProviders)
+	}
+
+	return &ProviderImportPayload{
+		Version:              version,
+		Source:               source,
+		HomepageUrl:          homepage,
+		IsAutoProtocolFanOut: isAutoFanOut,
+		Items:                items,
+	}, nil
 }
