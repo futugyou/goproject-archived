@@ -1105,7 +1105,7 @@ func ParseProviderImportPayload(text string) (*ProviderImportPayload, error) {
 	if err != nil || !uri.IsAbs() {
 		return nil, fmt.Errorf("Invalid URI or JSON format: %s", trimmed)
 	}
-	return parseProviderImportParse(uri)
+	return ParseProviderImportParse(uri)
 }
 
 func parseProviderImportJson(jsonBytes []byte, queryOverrides map[string]string) (*ProviderImportPayload, error) {
@@ -1207,12 +1207,12 @@ func parseProviderImportJson(jsonBytes []byte, queryOverrides map[string]string)
 		isInsecureHttp := false
 
 		if !isSingleGeminiOfficial {
-			validatedBaseUri, isInsecureHttp, err = validateEndpointUrl(rawBaseUrl)
+			validatedBaseUri, isInsecureHttp, err = ValidateEndpointUrl(rawBaseUrl)
 			if err != nil {
 				return nil, err
 			}
 		} else if strings.TrimSpace(rawBaseUrl) != "" {
-			validatedBaseUri, isInsecureHttp, err = validateEndpointUrl(rawBaseUrl)
+			validatedBaseUri, isInsecureHttp, err = ValidateEndpointUrl(rawBaseUrl)
 			if err != nil {
 				return nil, err
 			}
@@ -1253,7 +1253,7 @@ func parseProviderImportJson(jsonBytes []byte, queryOverrides map[string]string)
 			if proto == ProviderProtocolGeminiOfficialKey {
 				effectiveBaseUrl = "https://generativelanguage.googleapis.com"
 			} else if isMulti {
-				effectiveBaseUrl = normalizeBaseUrlForProtocol(rawBaseStr, proto, true)
+				effectiveBaseUrl = NormalizeBaseUrlForProtocol(rawBaseStr, proto, true)
 			} else {
 				effectiveBaseUrl = strings.TrimRight(strings.TrimSpace(rawBaseStr), "/")
 			}
@@ -1819,7 +1819,7 @@ func resolveProtocols(rawProtocol string) ([]ProviderProtocol, bool, error) {
 			continue
 		}
 
-		parsed, ok := TryParseProtocolToken(p)
+		parsed, ok := ParseProviderImportLinkProtocolToken(p)
 		if !ok {
 			return nil, false, fmt.Errorf("Unsupported protocol '%s'.", p)
 		}
@@ -1835,7 +1835,7 @@ func resolveProtocols(rawProtocol string) ([]ProviderProtocol, bool, error) {
 	return protocols, isAutoFanOut, nil
 }
 
-func validateEndpointUrl(rawUrl string) (*url.URL, bool, error) {
+func ValidateEndpointUrl(rawUrl string) (*url.URL, bool, error) {
 	if strings.TrimSpace(rawUrl) == "" {
 		return nil, false, errors.New("Missing baseUrl.")
 	}
@@ -1896,7 +1896,7 @@ func resolveAutoFanOutDefaultSelection(baseUri *url.URL) map[ProviderProtocol]st
 	}
 }
 
-func normalizeBaseUrlForProtocol(rawBaseUrl string, protocol ProviderProtocol, isMultiProtocolFanOut bool) string {
+func NormalizeBaseUrlForProtocol(rawBaseUrl string, protocol ProviderProtocol, isMultiProtocolFanOut bool) string {
 	if protocol == ProviderProtocolGeminiOfficialKey {
 		return "https://generativelanguage.googleapis.com"
 	}
@@ -2000,7 +2000,7 @@ func applyTierShortcut(
 	}
 }
 
-func TryParseProtocolToken(raw string) (ProviderProtocol, bool) {
+func ParseProviderImportLinkProtocolToken(raw string) (ProviderProtocol, bool) {
 	if strings.TrimSpace(raw) == "" {
 		return ProviderProtocolAnthropic, false
 	}
@@ -2025,7 +2025,7 @@ func TryParseProtocolToken(raw string) (ProviderProtocol, bool) {
 	}
 }
 
-func parseProviderImportParse(uri *url.URL) (*ProviderImportPayload, error) {
+func ParseProviderImportParse(uri *url.URL) (*ProviderImportPayload, error) {
 	if !IsProviderImportUri(uri) {
 		return nil, errors.New("Not an octopus://provider/import link.")
 	}
@@ -2208,7 +2208,7 @@ func tryParseFlatQuery(query map[string]string, version int) (*ProviderImportPay
 	var validatedBaseUri *url.URL
 	var isInsecureHttp bool
 	if !isSingleGeminiOfficial || strings.TrimSpace(rawBaseUrl) != "" {
-		validatedBaseUri, isInsecureHttp, err = validateEndpointUrl(rawBaseUrl)
+		validatedBaseUri, isInsecureHttp, err = ValidateEndpointUrl(rawBaseUrl)
 		if err != nil {
 			return nil, err
 		}
@@ -2244,7 +2244,7 @@ func tryParseFlatQuery(query map[string]string, version int) (*ProviderImportPay
 		if proto == ProviderProtocolGeminiOfficialKey {
 			effectiveBaseUrl = "https://generativelanguage.googleapis.com"
 		} else {
-			effectiveBaseUrl = normalizeBaseUrlForProtocol(rawBaseUrl, proto, isMulti)
+			effectiveBaseUrl = NormalizeBaseUrlForProtocol(rawBaseUrl, proto, isMulti)
 		}
 
 		var targetHost string
@@ -2312,4 +2312,208 @@ func tryParseFlatQuery(query map[string]string, version int) (*ProviderImportPay
 		IsAutoProtocolFanOut: isAutoFanOut,
 		Items:                items,
 	}, nil
+}
+
+type shareModelPayload struct {
+	Id            string   `json:"id"`
+	DisplayName   string   `json:"displayName,omitempty"`
+	Enabled       *bool    `json:"enabled,omitempty"`
+	Tier          string   `json:"tier,omitempty"`
+	Efforts       []string `json:"efforts,omitempty"`
+	ContextWindow int64    `json:"contextWindow,omitempty"`
+}
+
+type shareProviderPayload struct {
+	ExternalId           string              `json:"externalId,omitempty"`
+	Name                 string              `json:"name"`
+	Protocol             string              `json:"protocol"`
+	BaseURL              string              `json:"baseUrl,omitempty"`
+	AuthEnv              string              `json:"authEnv,omitempty"`
+	Headers              map[string]string   `json:"headers,omitempty"`
+	IsolateConfigDir     bool                `json:"isolateConfigDir"`
+	AllowRemoteTunnel    bool                `json:"allowRemoteTunnel"`
+	EnableAutoModeServer *bool               `json:"enableAutoModeServer,omitempty"`
+	Models               []shareModelPayload `json:"models,omitempty"`
+}
+
+type shareEnvelopePayload struct {
+	Version   int                    `json:"version"`
+	Source    string                 `json:"source"`
+	Providers []shareProviderPayload `json:"providers"`
+}
+
+func ProviderImportLinkBuildShareUri(record *ModelProviderRecord, compress bool) (string, error) {
+	if record == nil {
+		return "", errors.New("record must not be nil")
+	}
+
+	provider := shareProviderPayload{
+		Name:              sanitizeSingleLine(record.Name, ProviderImportLinkMaxNameLength),
+		Protocol:          ProviderProtocolToConfigName(record.Protocol),
+		IsolateConfigDir:  record.IsolateConfigDir,
+		AllowRemoteTunnel: record.AllowRemoteTunnel,
+	}
+
+	if trimmed := strings.TrimSpace(record.ExternalId); trimmed != "" {
+		provider.ExternalId = trimmed
+	}
+	if trimmed := strings.TrimSpace(record.BaseUrl); trimmed != "" {
+		provider.BaseURL = strings.TrimRight(trimmed, "/")
+	}
+	if record.Protocol == ProviderProtocolAnthropic {
+		if trimmed := strings.TrimSpace(record.AuthEnvPreference); trimmed != "" {
+			provider.AuthEnv = trimmed
+		}
+		if record.EnableAutoModeServer {
+			t := true
+			provider.EnableAutoModeServer = &t
+		}
+	}
+
+	if len(record.Headers) > 0 {
+		headers := make(map[string]string, len(record.Headers))
+		for k, v := range record.Headers {
+			trimmedKey := strings.TrimSpace(k)
+			if trimmedKey == "" {
+				continue
+			}
+			if _, forbidden := ForbiddenHeaders[strings.ToLower(trimmedKey)]; forbidden {
+				continue
+			}
+			headers[trimmedKey] = v
+		}
+		if len(headers) > 0 {
+			provider.Headers = headers
+		}
+	}
+
+	if len(record.Models) > 0 {
+		limit := len(record.Models)
+		if limit > ProviderImportLinkMaxModelsPerProvider {
+			limit = ProviderImportLinkMaxModelsPerProvider
+		}
+		models := make([]shareModelPayload, 0, limit)
+		for _, m := range record.Models[:limit] {
+			trimmedId := strings.TrimSpace(m.Id)
+			if trimmedId == "" {
+				continue
+			}
+
+			item := shareModelPayload{
+				Id: trimmedId,
+			}
+			if trimmedDisp := strings.TrimSpace(m.DisplayName); trimmedDisp != "" {
+				item.DisplayName = trimmedDisp
+			}
+			if !m.Enabled {
+				f := false
+				item.Enabled = &f
+			}
+			if m.Tier != ModelSlotTierNone {
+				item.Tier = strings.ToLower(string(m.Tier))
+			}
+			if len(m.SupportedEfforts) > 0 {
+				efforts := make([]string, 0, len(m.SupportedEfforts))
+				for _, e := range m.SupportedEfforts {
+					if trimmedEffort := strings.TrimSpace(e); trimmedEffort != "" {
+						efforts = append(efforts, strings.ToLower(trimmedEffort))
+					}
+				}
+				if len(efforts) > 0 {
+					item.Efforts = efforts
+				}
+			}
+			item.ContextWindow = int64(m.ContextWindow)
+
+			models = append(models, item)
+		}
+		if len(models) > 0 {
+			provider.Models = models
+		}
+	}
+
+	envelope := shareEnvelopePayload{
+		Version:   ProviderImportLinkCurrentVersion,
+		Source:    "octopus-share",
+		Providers: []shareProviderPayload{provider},
+	}
+
+	jsonBytes, err := json.Marshal(envelope)
+	if err != nil {
+		return "", fmt.Errorf("marshal share payload: %w", err)
+	}
+
+	encodedBytes := jsonBytes
+	if compress {
+		var buf bytes.Buffer
+		gw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+		if err != nil {
+			return "", fmt.Errorf("create gzip writer: %w", err)
+		}
+		if _, err := gw.Write(jsonBytes); err != nil {
+			_ = gw.Close()
+			return "", fmt.Errorf("write gzip payload: %w", err)
+		}
+		if err := gw.Close(); err != nil {
+			return "", fmt.Errorf("close gzip writer: %w", err)
+		}
+		encodedBytes = buf.Bytes()
+	}
+
+	return fmt.Sprintf(
+		"%s://%s%s?v=%d&data=%s",
+		ProviderImportLinkScheme,
+		ProviderImportLinkHost,
+		ProviderImportLinkPath,
+		ProviderImportLinkCurrentVersion,
+		toBase64Url(encodedBytes),
+	), nil
+}
+
+func ProviderImportLinkBuildQueryUri(
+	baseUrl string,
+	apiKey *string,
+	name *string,
+	protocol *string,
+	source *string,
+	models []string,
+) string {
+	parts := []string{fmt.Sprintf("v=%d", ProviderImportLinkCurrentVersion)}
+
+	if name != nil && strings.TrimSpace(*name) != "" {
+		parts = append(parts, "name="+escapeUriComponent(strings.TrimSpace(*name)))
+	}
+	if protocol != nil && strings.TrimSpace(*protocol) != "" {
+		parts = append(parts, "protocol="+escapeUriComponent(strings.TrimSpace(*protocol)))
+	}
+	if strings.TrimSpace(baseUrl) != "" {
+		parts = append(parts, "baseUrl="+escapeUriComponent(strings.TrimSpace(baseUrl)))
+	}
+	if apiKey != nil && strings.TrimSpace(*apiKey) != "" {
+		parts = append(parts, "apiKey="+escapeUriComponent(strings.TrimSpace(*apiKey)))
+	}
+	if len(models) > 0 {
+		cleaned := make([]string, 0, len(models))
+		for _, m := range models {
+			if trimmed := strings.TrimSpace(m); trimmed != "" {
+				cleaned = append(cleaned, trimmed)
+			}
+		}
+		if len(cleaned) > 0 {
+			parts = append(parts, "models="+escapeUriComponent(strings.Join(cleaned, ",")))
+		}
+	}
+	if source != nil && strings.TrimSpace(*source) != "" {
+		parts = append(parts, "source="+escapeUriComponent(strings.TrimSpace(*source)))
+	}
+
+	return fmt.Sprintf("%s://%s%s?%s", ProviderImportLinkScheme, ProviderImportLinkHost, ProviderImportLinkPath, strings.Join(parts, "&"))
+}
+
+func toBase64Url(data []byte) string {
+	return base64.RawURLEncoding.EncodeToString(data)
+}
+
+func escapeUriComponent(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
 }
