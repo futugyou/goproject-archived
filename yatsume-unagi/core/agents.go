@@ -10,7 +10,9 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -2605,4 +2607,109 @@ func agentExecutableCanonicalPath(path string) string {
 
 func AgentExecutableIsBareName(executable string) bool {
 	return executable != "" && !filepath.IsAbs(executable) && !strings.Contains(executable, "\\") && !strings.Contains(executable, "/")
+}
+
+func agentExecutableWindowsExtensions(environment map[string]string) []string {
+	configured := environment["PATHEXT"]
+	if configured == "" {
+		configured = os.Getenv("PATHEXT")
+	}
+	if configured == "" {
+		configured = ".COM;.EXE;.BAT;.CMD"
+	}
+
+	extensions := slices.DeleteFunc(strings.Split(configured, ";"), func(s string) bool {
+		return !strings.HasPrefix(s, ".")
+	})
+	extensions = slices.Insert(extensions, 0, "")
+	return extensions
+}
+
+func AgentExecutableResolveLaunchExecutable(executable, workingDirectory string, environment map[string]string) string {
+	executable = strings.TrimSpace(executable)
+	workingDirectory = strings.TrimSpace(workingDirectory)
+	if executable == "" {
+		return ""
+	}
+	if workingDirectory == "" {
+		workingDirectory, _ = os.Getwd()
+	}
+
+	baseDirectory, err := filepath.Abs(workingDirectory)
+	if err != nil {
+		return ""
+	}
+
+	if filepath.IsAbs(executable) || strings.Contains(executable, "/") || strings.Contains(executable, "\\") {
+		if filepath.IsAbs(executable) {
+			return agentExecutableExistingCanonicalPath(executable)
+		} else {
+			return agentExecutableExistingCanonicalPath(filepath.Join(baseDirectory, executable))
+		}
+	}
+
+	path := environment["PATH"]
+	if path == "" {
+		path = os.Getenv("PATH")
+	}
+
+	if path == "" {
+		return ""
+	}
+
+	extensions := []string{""}
+	if runtime.GOOS == "windows" {
+		extensions = agentExecutableWindowsExtensions(environment)
+	}
+	for _, rawDirectory := range strings.Split(path, string(os.PathSeparator)) {
+		directory := strings.Trim(rawDirectory, "\"")
+		if len(directory) == 0 {
+			directory = baseDirectory
+		} else if !filepath.IsAbs(directory) {
+			directory = filepath.Join(baseDirectory, directory)
+		}
+
+		for _, extension := range extensions {
+			candidate := filepath.Join(directory, executable+extension)
+			if agentExecutableIsExecutableFile(candidate) {
+				return agentExecutableCanonicalPath(candidate)
+			}
+		}
+	}
+	return ""
+}
+
+func agentExecutableExistingCanonicalPath(path string) string {
+	canonical := agentExecutableCanonicalPath(path)
+	if fileExists(canonical) {
+		return canonical
+	}
+	return ""
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return false
+	}
+	return !info.IsDir()
+}
+
+func agentExecutableIsExecutableFile(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		// 文件不存在、无权限或路径无效
+		return false
+	}
+
+	if info.IsDir() {
+		return false
+	}
+
+	if runtime.GOOS == "windows" {
+		return true
+	}
+
+	const anyExecute = 0o111 // u+x (0o100) | g+x (0o010) | o+x (0o001)
+	return (info.Mode().Perm() & anyExecute) != 0
 }
