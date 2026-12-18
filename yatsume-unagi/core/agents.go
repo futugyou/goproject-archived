@@ -645,6 +645,7 @@ type AgentLaunchOptions struct {
 	Env                   map[string]string
 	TunnelProvider        *RemoteTunnelProviderSpec `json:"-"`
 	TunnelLoopbackBaseUrl string                    `json:"-"`
+	McpServers            []string
 }
 
 type AgentInstallation struct {
@@ -2516,4 +2517,55 @@ func toBase64Url(data []byte) string {
 
 func escapeUriComponent(s string) string {
 	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
+}
+
+func AgentExecutableIsRecognized(definition AgentDefinition, effectiveExecutable string) bool {
+	effectiveExecutable = strings.TrimSpace(effectiveExecutable)
+	if effectiveExecutable == "" || len(definition.Detect.Executables) == 0 {
+		return false
+	}
+
+	name := agentExecutableFileName(effectiveExecutable)
+	if len(name) == 0 {
+		return false
+	}
+
+	stem := agentExecutableWithoutKnownExtension(name)
+	for _, expected := range definition.Detect.Executables {
+		expected = strings.TrimSpace(expected)
+		if expected == "" {
+			continue
+		}
+		expectedName := agentExecutableFileName(expected)
+		if len(expectedName) == 0 {
+			continue
+		}
+		if strings.EqualFold(name, expectedName) {
+			return true
+		}
+		if strings.EqualFold(stem, agentExecutableWithoutKnownExtension(expectedName)) {
+			return true
+		}
+	}
+	return false
+}
+
+func agentExecutableWithoutKnownExtension(name string) string {
+	dot := strings.LastIndex(name, ".")
+	if dot <= 0 {
+		return name
+	}
+	switch strings.ToLower(name[dot+1:]) {
+	case "exe", "cmd", "bat", "com", "ps1":
+		return name[:dot]
+	}
+	return name
+}
+
+func agentExecutableFileName(path string) string {
+	slash := strings.LastIndexAny(path, "/\\")
+	if slash >= 0 {
+		return path[slash+1:]
+	}
+	return path
 }
