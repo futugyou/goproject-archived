@@ -2713,3 +2713,151 @@ func agentExecutableIsExecutableFile(path string) bool {
 	const anyExecute = 0o111 // u+x (0o100) | g+x (0o010) | o+x (0o001)
 	return (info.Mode().Perm() & anyExecute) != 0
 }
+
+type AgentLifecycleEventKind string
+
+const AgentLifecycleEventSessionStarted AgentLifecycleEventKind = "session_started"
+const AgentLifecycleEventSessionEnded AgentLifecycleEventKind = "session_ended"
+const AgentLifecycleEventTurnStarted AgentLifecycleEventKind = "turn_started"
+const AgentLifecycleEventTurnWaiting AgentLifecycleEventKind = "turn_waiting"
+const AgentLifecycleEventTurnResumed AgentLifecycleEventKind = "turn_resumed"
+const AgentLifecycleEventTurnCompleted AgentLifecycleEventKind = "turn_completed"
+const AgentLifecycleEventTurnFailed AgentLifecycleEventKind = "turn_failed"
+const AgentLifecycleEventTurnCancelled AgentLifecycleEventKind = "turn_cancelled"
+
+func AgentLifecycleEventKindValid(kind string) bool {
+	switch kind {
+	case "session_started", "session_ended", "turn_started", "turn_waiting", "turn_resumed", "turn_failed", "turn_cancelled":
+		return true
+	}
+	return false
+}
+
+type AgentWaitReason string
+
+const AgentWaitToolApproval AgentWaitReason = "tool_approval"
+const AgentWaitPlanApproval AgentWaitReason = "plan_approval"
+const AgentWaitUserInput AgentWaitReason = "user_input"
+const AgentWaitUrlElicitation AgentWaitReason = "url_elicitation"
+const AgentWaitAuthRequired AgentWaitReason = "auth_required"
+const AgentWaitUnspecified AgentWaitReason = "unspecified"
+
+func AgentWaitReasonNormalize(reason string) AgentWaitReason {
+	switch reason {
+	case "tool_approval":
+		return AgentWaitToolApproval
+	case "plan_approval":
+		return AgentWaitPlanApproval
+	case "user_input":
+		return AgentWaitUserInput
+	case "url_elicitation":
+		return AgentWaitUrlElicitation
+	case "auth_required":
+		return AgentWaitAuthRequired
+	}
+	return AgentWaitUnspecified
+}
+
+type AgentLifecycleFailureKind string
+
+const AgentLifecycleFailureAuthRequired AgentLifecycleFailureKind = "auth_required"
+const AgentLifecycleFailureTransportLost AgentLifecycleFailureKind = "transport_lost"
+const AgentLifecycleFailureAgentError AgentLifecycleFailureKind = "agent_error"
+const AgentLifecycleFailureUnknown AgentLifecycleFailureKind = "unknown"
+
+func AgentLifecycleFailureKindNormalize(kind AgentLifecycleFailureKind) AgentLifecycleFailureKind {
+	switch kind {
+	case "auth_required":
+		return AgentLifecycleFailureAuthRequired
+	case "transport_lost":
+		return AgentLifecycleFailureTransportLost
+	case "agent_error":
+		return AgentLifecycleFailureAgentError
+	}
+	return AgentLifecycleFailureUnknown
+}
+
+type AgentLifecycleSurface string
+
+const AgentLifecycleGui AgentLifecycleSurface = "gui"
+const AgentLifecycleTerminal AgentLifecycleSurface = "terminal"
+const AgentLifecycleRemote AgentLifecycleSurface = "remote"
+
+func AgentLifecycleSurfaceNormalize(surface string) AgentLifecycleSurface {
+	switch surface {
+	case "terminal":
+		return AgentLifecycleTerminal
+	case "remote":
+		return AgentLifecycleRemote
+	}
+	return AgentLifecycleGui
+}
+
+type AgentLifecycleSessionState string
+
+const AgentLifecycleSessionIdle AgentLifecycleSessionState = "idle"
+const AgentLifecycleSessionWorking AgentLifecycleSessionState = "working"
+const AgentLifecycleSessionWaiting AgentLifecycleSessionState = "waiting"
+const AgentLifecycleSessionError AgentLifecycleSessionState = "error"
+const AgentLifecycleSessionEnded AgentLifecycleSessionState = "ended"
+
+type AgentLifecycleEventInput struct {
+	ProjectId   string
+	SessionId   string
+	AgentId     string
+	Surface     string
+	Kind        string
+	TurnId      string
+	WaitReason  string
+	FailureKind string
+	OccurredAt  *time.Time
+}
+
+type AgentLifecycleEvent struct {
+	Sequence      int64
+	Cursor        string
+	EventId       string
+	OccurredAt    time.Time
+	ProjectId     string
+	SessionId     string
+	AgentId       string
+	Surface       string
+	Kind          string
+	TurnId        string
+	WaitReason    string
+	FailureKind   string
+	SchemaVersion int //default: 1
+}
+
+type LifecycleSessionSnapshot struct {
+	ProjectId  string
+	SessionId  string
+	AgentId    string
+	Surface    string
+	State      string
+	TurnId     string
+	WaitReason string
+	UpdatedAt  time.Time
+}
+
+type LifecycleEventReadResult struct {
+	Events         []AgentLifecycleEvent
+	NextCursor     string
+	HasMore        bool
+	CursorExpired  bool
+	OldestCursor   string
+	LatestSequence int64
+	RetentionDays  int
+	Reconciliation []LifecycleSessionSnapshot
+}
+
+type ILifecycleEventStore interface {
+	GetRetentionDays() int
+	GetMaxEvents() int
+	Append(input AgentLifecycleEventInput) AgentLifecycleEvent
+	//  default: limit 100 ,fromStart false
+	Read(cursor string, allowedProjectIds []string, limit int, fromStart bool) LifecycleEventReadResult
+	GetTailCursor() string
+	PurgeProject(projectId string) int
+	Prune() int
+}
