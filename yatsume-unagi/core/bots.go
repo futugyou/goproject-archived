@@ -1,0 +1,406 @@
+package core
+
+import "time"
+
+type BotChatKind string
+
+const (
+	BotChatKindHome        BotChatKind = "Home"
+	BotChatKindChat        BotChatKind = "Chat"
+	BotChatKindAutomation  BotChatKind = "Automation"
+	BotChatKindConnector   BotChatKind = "Connector"
+	BotChatKindGroupMember BotChatKind = "GroupMember"
+	BotChatKindChannel     BotChatKind = "Channel"
+)
+
+type BotChatStatus string
+
+const (
+	BotChatStatusIdle     BotChatStatus = "Idle"
+	BotChatStatusWorking  BotChatStatus = "Working"
+	BotChatStatusNeedsYou BotChatStatus = "NeedsYou"
+	BotChatStatusDone     BotChatStatus = "Done"
+	BotChatStatusClosed   BotChatStatus = "Closed"
+)
+
+type BotWorkItemStatus string
+
+const (
+	BotWorkItemStatusPlanned  BotWorkItemStatus = "Planned"
+	BotWorkItemStatusWorking  BotWorkItemStatus = "Working"
+	BotWorkItemStatusNeedsYou BotWorkItemStatus = "NeedsYou"
+	BotWorkItemStatusDone     BotWorkItemStatus = "Done"
+	BotWorkItemStatusCanceled BotWorkItemStatus = "Canceled"
+)
+
+type BotWorkItemPriority string
+
+const (
+	BotWorkItemPriorityLow    BotWorkItemPriority = "Low"
+	BotWorkItemPriorityNormal BotWorkItemPriority = "Normal"
+	BotWorkItemPriorityHigh   BotWorkItemPriority = "High"
+)
+
+const (
+	BotScheduleKindCustom            = "custom"
+	BotScheduleKindLookAround        = "look_around"
+	BotScheduleKindMemoryMaintenance = "memory_maintenance"
+)
+
+const (
+	BotScheduleRunStatusSent   = "sent"
+	BotScheduleRunStatusMissed = "missed"
+	BotScheduleRunStatusFailed = "failed"
+)
+
+type BotDefinition struct {
+	Id                          string                `json:"id"`
+	Name                        string                `json:"name"`
+	Slug                        string                `json:"slug"`
+	AgentId                     string                `json:"agentId"`
+	Model                       string                `json:"model"`
+	BackendRef                  string                `json:"backendRef"`
+	HostDeviceKey               string                `json:"hostDeviceKey"`
+	WorkingDirectory            string                `json:"workingDirectory"`
+	Group                       string                `json:"group"`
+	Color                       string                `json:"color"`
+	Icon                        string                `json:"icon"`
+	Image                       string                `json:"image"`
+	Soul                        string                `json:"soul"`
+	TemplateId                  string                `json:"templateId"`
+	IsPaused                    bool                  `json:"isPaused"`
+	AllowLocalBotDelegation     bool                  `json:"allowLocalBotDelegation"`
+	IsUnread                    bool                  `json:"isUnread"`
+	PermissionMode              string                `json:"permissionMode"`
+	LookAroundEnabled           bool                  `json:"lookAroundEnabled"`
+	LookAroundIntervalHours     int                   `json:"lookAroundIntervalHours"`
+	TidyUpMemoryEnabled         bool                  `json:"tidyUpMemoryEnabled"`
+	AutoCompactEnabled          bool                  `json:"autoCompactEnabled"`
+	AutoCompactThresholdPercent int                   `json:"autoCompactThresholdPercent"`
+	StaleAfterDays              int                   `json:"staleAfterDays"`
+	WhoCanAsk                   string                `json:"whoCanAsk"`
+	NotifyNeedsPermission       bool                  `json:"notifyNeedsPermission"`
+	NotifyTaskCompleted         bool                  `json:"notifyTaskCompleted"`
+	NotifyUnableToComplete      bool                  `json:"notifyUnableToComplete"`
+	SetupNotes                  string                `json:"setupNotes"`
+	IsExpanded                  bool                  `json:"isExpanded"`
+	HomeChatId                  string                `json:"homeChatId"`
+	ActiveChatId                string                `json:"activeChatId"`
+	DockLayout                  string                `json:"dockLayout"`
+	Chats                       []BotChat             `json:"chats"`
+	Connectors                  []BotConnectorBinding `json:"connectors"`
+	Channels                    []BotChannelBinding   `json:"channels"`
+	Items                       []BotWorkItem         `json:"items"`
+	Schedules                   []BotSchedule         `json:"schedules"`
+	CreatedAt                   time.Time             `json:"createdAt"`
+}
+
+func DefaultBotDefinition() BotDefinition {
+	return BotDefinition{
+		Slug:                        "bot",
+		AgentId:                     "claude",
+		HostDeviceKey:               "local",
+		Color:                       "#5b5bd6",
+		PermissionMode:              "same_as_chat",
+		LookAroundEnabled:           true,
+		LookAroundIntervalHours:     4,
+		TidyUpMemoryEnabled:         true,
+		AutoCompactEnabled:          true,
+		AutoCompactThresholdPercent: 80,
+		StaleAfterDays:              5,
+		WhoCanAsk:                   "only_you",
+		NotifyNeedsPermission:       true,
+		NotifyTaskCompleted:         true,
+		NotifyUnableToComplete:      true,
+		IsExpanded:                  true,
+		Chats:                       []BotChat{},
+		Connectors:                  []BotConnectorBinding{},
+		Channels:                    []BotChannelBinding{},
+		Items:                       []BotWorkItem{},
+		Schedules:                   []BotSchedule{},
+		CreatedAt:                   time.Now().UTC(),
+	}
+}
+
+type BotChat struct {
+	Id                     string            `json:"id"`
+	Kind                   BotChatKind       `json:"kind"`
+	Title                  string            `json:"title"`
+	CustomTitle            string            `json:"customTitle"`
+	AgentId                string            `json:"agentId"`
+	Model                  string            `json:"model"`
+	Effort                 string            `json:"effort"`
+	Fast                   *bool             `json:"fast"`
+	Permission             string            `json:"permission"`
+	AccountId              string            `json:"accountId"`
+	BackendRef             string            `json:"backendRef"`
+	Env                    map[string]string `json:"env"`
+	McpServers             []string          `json:"mcpServers"`
+	Subtitle               string            `json:"subtitle"`
+	SessionId              string            `json:"sessionId"`
+	AcpSessionId           string            `json:"acpSessionId"`
+	Surface                AgentSurface      `json:"surface"`
+	Status                 BotChatStatus     `json:"status"`
+	IsOpen                 bool              `json:"isOpen"`
+	CreatedAt              time.Time         `json:"createdAt"`
+	LastActivityAt         time.Time         `json:"lastActivityAt"`
+	ClosedAt               time.Time         `json:"closedAt"`
+	GroupId                string            `json:"groupId"`
+	GroupThreadId          string            `json:"groupThreadId"`
+	ChannelBindingId       string            `json:"channelBindingId"`
+	ChannelConversationKey string            `json:"channelConversationKey"`
+	ParentChatId           string            `json:"parentChatId"`
+	ProjectId              string            `json:"projectId"`
+	WorkingDirectory       string            `json:"workingDirectory"`
+}
+
+func (c BotChat) DisplayTitle() string {
+	if c.CustomTitle != "" {
+		return c.CustomTitle
+	}
+	return c.Title
+}
+
+func DefaultBotChat() BotChat {
+	now := time.Now().UTC()
+	return BotChat{
+		Kind:           BotChatKindChat,
+		Status:         BotChatStatusIdle,
+		IsOpen:         true,
+		CreatedAt:      now,
+		LastActivityAt: now,
+	}
+}
+
+type BotConnectorBinding struct {
+	Id            string    `json:"id"`
+	AppId         string    `json:"appId"`
+	DisplayName   string    `json:"displayName"`
+	Category      string    `json:"category"`
+	Description   string    `json:"description"`
+	Url           string    `json:"url"`
+	Transport     string    `json:"transport"`
+	AuthMode      string    `json:"authMode"`
+	HasSecret     bool      `json:"hasSecret"`
+	VariableValue string    `json:"variableValue"`
+	Enabled       bool      `json:"enabled"`
+	StatusText    string    `json:"statusText"`
+	ConnectedAt   time.Time `json:"connectedAt"`
+}
+
+func DefaultBotConnectorBinding() BotConnectorBinding {
+	return BotConnectorBinding{
+		Category:    "coding",
+		Transport:   "http",
+		AuthMode:    "none",
+		Enabled:     true,
+		ConnectedAt: time.Now().UTC(),
+	}
+}
+
+type BotWorkItem struct {
+	Id          string              `json:"id"`
+	Number      int                 `json:"number"`
+	Title       string              `json:"title"`
+	Status      BotWorkItemStatus   `json:"status"`
+	Question    string              `json:"question"`
+	Options     []string            `json:"options"`
+	ChatId      string              `json:"chatId"`
+	Meta        string              `json:"meta"`
+	StartAt     time.Time           `json:"startAt"`
+	DueAt       time.Time           `json:"dueAt"`
+	CompletedAt time.Time           `json:"completedAt"`
+	IsAllDay    bool                `json:"isAllDay"`
+	Priority    BotWorkItemPriority `json:"priority"`
+	Progress    int                 `json:"progress"`
+	DependsOn   []string            `json:"dependsOn"`
+	CreatedAt   time.Time           `json:"createdAt"`
+	UpdatedAt   time.Time           `json:"updatedAt"`
+}
+
+func (w BotWorkItem) IsClosed() bool {
+	return w.Status == BotWorkItemStatusDone || w.Status == BotWorkItemStatusCanceled
+}
+
+func (w BotWorkItem) HasScheduleDates() bool {
+	return !w.StartAt.IsZero() || !w.DueAt.IsZero()
+}
+
+func DefaultBotWorkItem() BotWorkItem {
+	now := time.Now().UTC()
+	return BotWorkItem{
+		Status:    BotWorkItemStatusPlanned,
+		Options:   []string{},
+		Priority:  BotWorkItemPriorityNormal,
+		DependsOn: []string{},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+}
+
+type BotScheduleRunRecord struct {
+	ScheduledAt time.Time `json:"scheduledAt"`
+	ExecutedAt  time.Time `json:"executedAt"`
+	Status      string    `json:"status"`
+	Summary     string    `json:"summary"`
+	Error       string    `json:"error"`
+	DurationMs  int       `json:"durationMs"`
+}
+
+func DefaultBotScheduleRunRecord() BotScheduleRunRecord {
+	return BotScheduleRunRecord{
+		Status: BotScheduleRunStatusSent,
+	}
+}
+
+type BotSchedule struct {
+	Id                     string                 `json:"id"`
+	Kind                   string                 `json:"kind"`
+	Title                  string                 `json:"title"`
+	Prompt                 string                 `json:"prompt"`
+	Cron                   string                 `json:"cron"`
+	RunAt                  time.Time              `json:"runAt"`
+	ChatId                 string                 `json:"chatId"`
+	DeliverToChannel       string                 `json:"deliverToChannel"`
+	WorkItemId             string                 `json:"workItemId"`
+	StartsAt               time.Time              `json:"startsAt"`
+	EndsAt                 time.Time              `json:"endsAt"`
+	MaxRuns                int                    `json:"maxRuns"`
+	StopWhenWorkItemClosed bool                   `json:"stopWhenWorkItemClosed"`
+	IsCompleted            bool                   `json:"isCompleted"`
+	Enabled                bool                   `json:"enabled"`
+	CreatedBy              string                 `json:"createdBy"`
+	CreatedAt              time.Time              `json:"createdAt"`
+	NextRunAt              time.Time              `json:"nextRunAt"`
+	LastRunAt              time.Time              `json:"lastRunAt"`
+	LastRunStatus          string                 `json:"lastRunStatus"`
+	LastRunError           string                 `json:"lastRunError"`
+	RunCount               int                    `json:"runCount"`
+	RecentRuns             []BotScheduleRunRecord `json:"recentRuns"`
+}
+
+func (s BotSchedule) IsRecurring() bool {
+	return s.Cron != ""
+}
+
+func (s BotSchedule) IsBuiltIn() bool {
+	return s.Kind != BotScheduleKindCustom
+}
+
+func DefaultBotSchedule() BotSchedule {
+	return BotSchedule{
+		Kind:                   BotScheduleKindCustom,
+		StopWhenWorkItemClosed: true,
+		Enabled:                true,
+		CreatedBy:              "agent",
+		CreatedAt:              time.Now().UTC(),
+		RecentRuns:             []BotScheduleRunRecord{},
+	}
+}
+
+type BotsDocument struct {
+	Version             int             `json:"version"`
+	IsBotMode           bool            `json:"isBotMode"`
+	ActiveBotId         string          `json:"activeBotId"`
+	ActiveChatId        string          `json:"activeChatId"`
+	ActiveGroupId       string          `json:"activeGroupId"`
+	ActiveGroupThreadId string          `json:"activeGroupThreadId"`
+	Bots                []BotDefinition `json:"bots"`
+}
+
+func DefaultBotsDocument() BotsDocument {
+	return BotsDocument{
+		Version: 1,
+		Bots:    []BotDefinition{},
+	}
+}
+
+type BotHomeManifest struct {
+	Version       int       `json:"version"`
+	Id            string    `json:"id"`
+	Name          string    `json:"name"`
+	Slug          string    `json:"slug"`
+	AgentId       string    `json:"agentId"`
+	Model         string    `json:"model"`
+	HostDeviceKey string    `json:"hostDeviceKey"`
+	Color         string    `json:"color"`
+	IsPaused      bool      `json:"isPaused"`
+	HomeChatId    string    `json:"homeChatId"`
+	Connectors    []string  `json:"connectors"`
+	CreatedAt     time.Time `json:"createdAt"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+}
+
+func DefaultBotHomeManifest() BotHomeManifest {
+	return BotHomeManifest{
+		Version:    1,
+		Connectors: []string{},
+	}
+}
+
+type BotShareConnectorDto struct {
+	AppId         string `json:"appId"`
+	DisplayName   string `json:"displayName"`
+	Url           string `json:"url"`
+	Transport     string `json:"transport"`
+	AuthMode      string `json:"authMode"`
+	VariableValue string `json:"variableValue"`
+}
+
+func DefaultBotShareConnectorDto() BotShareConnectorDto {
+	return BotShareConnectorDto{
+		Transport: "http",
+		AuthMode:  "none",
+	}
+}
+
+type BotSharePayload struct {
+	Version                 int                    `json:"version"`
+	Name                    string                 `json:"name"`
+	AgentId                 string                 `json:"agentId"`
+	Model                   string                 `json:"model"`
+	Color                   string                 `json:"color"`
+	Icon                    string                 `json:"icon"`
+	TemplateId              string                 `json:"templateId"`
+	PermissionMode          string                 `json:"permissionMode"`
+	LookAroundEnabled       bool                   `json:"lookAroundEnabled"`
+	LookAroundIntervalHours int                    `json:"lookAroundIntervalHours"`
+	TidyUpMemoryEnabled     bool                   `json:"tidyUpMemoryEnabled"`
+	StaleAfterDays          int                    `json:"staleAfterDays"`
+	SetupNotes              string                 `json:"setupNotes"`
+	SoulMarkdown            string                 `json:"soulMarkdown"`
+	MemoryMarkdown          string                 `json:"memoryMarkdown"`
+	Connectors              []BotShareConnectorDto `json:"connectors"`
+	Channels                []BotShareChannelDto   `json:"channels"`
+}
+
+func DefaultBotSharePayload() BotSharePayload {
+	return BotSharePayload{
+		Version:                 1,
+		AgentId:                 "claude",
+		Color:                   "#5b5bd6",
+		PermissionMode:          "same_as_chat",
+		LookAroundEnabled:       true,
+		LookAroundIntervalHours: 4,
+		TidyUpMemoryEnabled:     true,
+		StaleAfterDays:          5,
+		Connectors:              []BotShareConnectorDto{},
+		Channels:                []BotShareChannelDto{},
+	}
+}
+
+type BotMcpServerEntry struct {
+	Type    string            `json:"type"`
+	Url     string            `json:"url"`
+	Headers map[string]string `json:"headers"`
+}
+
+func DefaultBotMcpServerEntry() BotMcpServerEntry {
+	return BotMcpServerEntry{
+		Type: "http",
+	}
+}
+
+type BotMcpFileDocument struct {
+	McpServers map[string]BotMcpServerEntry `json:"mcpServers"`
+}
