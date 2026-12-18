@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -2568,4 +2569,40 @@ func agentExecutableFileName(path string) string {
 		return path[slash+1:]
 	}
 	return path
+}
+
+func AgentExecutableIsSameExecutable(scannedPath, effectiveExecutable string) bool {
+	scannedPath = strings.TrimSpace(scannedPath)
+	effectiveExecutable = strings.TrimSpace(effectiveExecutable)
+	if scannedPath == "" || effectiveExecutable == "" {
+		return false
+	}
+	if !strings.Contains(effectiveExecutable, "/") && !strings.Contains(effectiveExecutable, "\\") {
+		return false
+	}
+
+	return agentExecutableCanonicalPath(scannedPath) == agentExecutableCanonicalPath(effectiveExecutable)
+}
+
+func agentExecutableCanonicalPath(path string) string {
+	full, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+
+	resolved, err := filepath.EvalSymlinks(full)
+	if err != nil {
+		return full
+	}
+
+	absResolved, err := filepath.Abs(resolved)
+	if err != nil {
+		return filepath.Clean(resolved)
+	}
+
+	return absResolved
+}
+
+func AgentExecutableIsBareName(executable string) bool {
+	return executable != "" && !filepath.IsAbs(executable) && !strings.Contains(executable, "\\") && !strings.Contains(executable, "/")
 }
