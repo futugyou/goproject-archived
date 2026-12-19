@@ -2,6 +2,7 @@ package core
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -931,4 +932,113 @@ func buildDaySummaries(tasks []BotCalendarTaskBar, standalone []BotCalendarCheck
 		}
 	}
 	return result
+}
+
+func BotCalendarIcsExport(bots []BotDefinition, scopeBotId string, now time.Time) string {
+	escape := strings.NewReplacer("\\", "\\\\", ";", "\\;", ",", "\\,", "\r\n", "\\n", "\n", "\\n")
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	stamp := now.Format("20060102T150405Z")
+	sb := strings.Builder{}
+	sb.WriteString("BEGIN:VCALENDAR\r\n")
+	sb.WriteString("VERSION:2.0\r\n")
+	sb.WriteString("PRODID:-//Octopus//Bot Calendar//EN\r\n")
+	sb.WriteString("CALSCALE:GREGORIAN\r\n")
+
+	for _, bot := range bots {
+		if scopeBotId != "" && !strings.EqualFold(bot.Id, scopeBotId) {
+			continue
+		}
+
+		for _, item := range bot.Items {
+			if !item.HasScheduleDates() {
+				continue
+			}
+			start, end := item.ResolveEffectiveRange(now)
+			sb.WriteString("BEGIN:VEVENT\r\n")
+			sb.WriteString("UID:workitem-")
+			sb.WriteString(item.Id)
+			sb.WriteString("@octopus\r\n")
+			sb.WriteString("DTSTAMP:")
+			sb.WriteString(stamp)
+			sb.WriteString("\r\n")
+			if item.IsAllDay {
+				sDate := start
+				eDate := end
+				sb.WriteString("DTSTART;VALUE=DATE:")
+				sb.WriteString(sDate.Format("20060102"))
+				sb.WriteString("\r\n")
+				sb.WriteString("DTEND;VALUE=DATE:")
+				sb.WriteString(eDate.Format("20060102"))
+				sb.WriteString("\r\n")
+			} else {
+				sb.WriteString("DTSTART:")
+				sb.WriteString(start.Format("20060102T150405Z"))
+				sb.WriteString("\r\n")
+				sb.WriteString("DTEND:")
+				sb.WriteString(end.Format("20060102T150405Z"))
+				sb.WriteString("\r\n")
+			}
+			sb.WriteString("SUMMARY:")
+			sb.WriteString(escape.Replace(fmt.Sprintf("[%s] #%d %s", bot.Name, item.Number, item.Title)))
+			sb.WriteString("\r\n")
+			desc := fmt.Sprintf("Status: %s", item.Status)
+			if item.Question != "" {
+				desc += fmt.Sprintf("\n%s", item.Question)
+			}
+			if item.Meta != "" {
+				desc += fmt.Sprintf("\nNote: %s", item.Meta)
+			}
+
+			sb.WriteString("DESCRIPTION:")
+			sb.WriteString(escape.Replace(desc))
+			sb.WriteString("\r\n")
+			sb.WriteString("END:VEVENT\r\n")
+		}
+
+		for _, sch := range bot.Schedules {
+			if sch.IsBuiltIn() || sch.IsCompleted || !sch.Enabled {
+				continue
+			}
+			if sch.WorkItemId != "" {
+				continue
+			}
+			when := sch.NextRunAt
+			if when.IsZero() {
+				when = sch.RunAt
+			}
+			if when.IsZero() {
+				continue
+			}
+			sb.WriteString("BEGIN:VEVENT\r\n")
+			sb.WriteString("UID:schedule-")
+			sb.WriteString(sch.Id)
+			sb.WriteString("@octopus\r\n")
+			sb.WriteString("DTSTAMP:")
+			sb.WriteString(stamp)
+			sb.WriteString("\r\n")
+			sb.WriteString("DTSTART:")
+			sb.WriteString(when.Format("20060102T150405Z"))
+			sb.WriteString("\r\n")
+			sb.WriteString("DTEND:")
+			sb.WriteString(when.Add(15 * time.Minute).Format("20060102T150405Z"))
+			sb.WriteString("\r\n")
+			label := sch.Title
+			if label == "" {
+				label = sch.Prompt
+			}
+			sb.WriteString("SUMMARY:")
+			sb.WriteString(escape.Replace(fmt.Sprintf("[%s] %s", bot.Name, label)))
+			sb.WriteString("\r\n")
+			sb.WriteString("DESCRIPTION:")
+			sb.WriteString(escape.Replace(sch.Prompt))
+			sb.WriteString("\r\n")
+			sb.WriteString("END:VEVENT\r\n")
+		}
+	}
+
+	sb.WriteString("END:VCALENDAR\r\n")
+	return sb.String()
 }
