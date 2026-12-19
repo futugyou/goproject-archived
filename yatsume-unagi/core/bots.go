@@ -218,6 +218,14 @@ type BotWorkItem struct {
 	UpdatedAt   time.Time           `json:"updatedAt"`
 }
 
+func (b *BotWorkItem) IsOverdue(now time.Time) bool {
+	if b == nil {
+		return false
+	}
+
+	return b.DueAt.Before(now) && !b.IsClosed()
+}
+
 func (w BotWorkItem) IsClosed() bool {
 	return w.Status == BotWorkItemStatusDone || w.Status == BotWorkItemStatusCanceled
 }
@@ -403,4 +411,71 @@ func DefaultBotMcpServerEntry() BotMcpServerEntry {
 
 type BotMcpFileDocument struct {
 	McpServers map[string]BotMcpServerEntry `json:"mcpServers"`
+}
+
+type BotCalendarQuery struct {
+	RangeStart                time.Time
+	RangeEnd                  time.Time
+	TimeZone                  *time.Location
+	ScopeBotId                string
+	IncludeCompleted          bool
+	IncludeBuiltIn            bool
+	StatusFilter              BotWorkItemStatus
+	OverdueOnly               bool
+	MaxOccurrencesPerSchedule int //default 200
+}
+
+type BotCalendarCheckpoint struct {
+	BotID        string
+	BotName      string
+	BotColor     string
+	ScheduleId   string
+	WorkItemId   string
+	Title        string
+	At           time.Time
+	IsPast       bool
+	IsBuiltIn    bool
+	RunStatus    string
+	Summary      string
+	Error        string
+	TargetChatId string
+}
+
+type BotCalendarTaskBar struct {
+	BotID            string
+	BotName          string
+	BotColor         string
+	Item             BotWorkItem
+	EffectiveStart   time.Time
+	EffectiveEnd     time.Time
+	HasExplicitStart bool
+	HasExplicitDue   bool
+	IsOverdue        bool
+	Checkpoints      []BotCalendarCheckpoint
+	LinkedSchedules  []BotSchedule
+}
+
+type BotCalendarUnscheduledTask struct {
+	BotID    string
+	BotName  string
+	BotColor string
+	Item     BotWorkItem
+}
+
+type BotCalendarDaySummary struct {
+	Date            time.Time
+	ActiveTaskCount int
+	CheckpointCount int
+	NeedsYouCount   int
+	OverdueCount    int
+}
+
+type BotCalendarSnapshot struct {
+	ScheduledTasks        []BotCalendarTaskBar
+	UnscheduledTasks      []BotCalendarUnscheduledTask
+	StandaloneCheckpoints []BotCalendarCheckpoint
+	Days                  map[time.Time]BotCalendarDaySummary
+	TotalActiveToday      int
+	TotalOverdue          int
+	TotalNeedsYou         int
 }
