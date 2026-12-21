@@ -8,7 +8,7 @@ require (
 	github.com/futugyou/extensions_ai v0.0.1
 	github.com/google/uuid v1.6.0
 	github.com/joho/godotenv v1.5.1
-	github.com/pterm/pterm v0.12.84
+	github.com/pterm/pterm v0.12.85
 	github.com/spf13/cobra v1.10.2
 )
 
@@ -21,17 +21,17 @@ require (
 	github.com/containerd/console v1.0.5 // indirect
 	github.com/futugyou/yomawari v0.0.1 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
-	github.com/lithammer/fuzzysearch v1.1.8 // indirect
-	github.com/mattn/go-runewidth v0.0.24 // indirect
-	github.com/openai/openai-go/v3 v3.70.0 // indirect
+	github.com/lithammer/fuzzysearch v1.1.9 // indirect
+	github.com/mattn/go-runewidth v0.0.32 // indirect
+	github.com/openai/openai-go/v3 v3.111.0 // indirect
 	github.com/spf13/pflag v1.0.9 // indirect
-	github.com/tidwall/gjson v1.19.0 // indirect
+	github.com/tidwall/gjson v1.20.6 // indirect
 	github.com/tidwall/match v1.2.0 // indirect
-	github.com/tidwall/pretty v1.2.1 // indirect
+	github.com/tidwall/pretty v1.3.0 // indirect
 	github.com/tidwall/sjson v1.2.5 // indirect
-	golang.org/x/sys v0.47.0 // indirect
-	golang.org/x/term v0.43.0 // indirect
-	golang.org/x/text v0.41.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
+	golang.org/x/term v0.49.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 )
 
 replace github.com/futugyou/extensions_ai v0.0.1 => ../extensions_ai
