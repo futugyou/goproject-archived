@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 type BotChatKind string
@@ -637,4 +639,94 @@ func TryParseBotGroupMemberIdentity(memberId string) (hostId, botId string, ok b
 
 	ok = hostId != "" && botId != "" && strings.EqualFold(CreateBotGroupMemberIdentity(hostId, botId), memberId)
 	return
+}
+
+type BotGroupMemberReference struct {
+	HostId   string
+	BotId    string
+	BotName  string
+	BotColor string // "#5b5bd6";
+	BotIcon  string
+	BotImage string
+	AgentId  string // "claude";
+}
+
+func (b *BotGroupMemberReference) MemberId() string {
+	return CreateBotGroupMemberIdentity(b.HostId, b.BotId)
+}
+
+type BotGroupMember struct {
+	BotId                  string
+	Source                 *BotGroupMemberReference
+	ChatId                 string
+	StoppedThroughSequence int64
+}
+
+type BotGroupThread struct {
+	Id            string
+	Title         string
+	Members       []BotGroupMember
+	FormerChatIds []string
+	CreatedAt     time.Time
+}
+
+type BotGroupLatestPreview struct {
+	AuthorName string
+	Text       string
+	At         time.Time
+}
+
+const BotGroupDefinitionDefaultMaxHops = 6
+const BotGroupDefinitionMaxMembers = 32
+
+type BotGroupDefinition struct {
+	Id               string
+	Name             string
+	HostDeviceKey    string
+	WorkingDirectory string
+	Revision         int
+	ReplyMode        BotGroupReplyMode
+	MaxHops          int
+	PermissionMode   string
+	Members          []BotGroupMember
+	FormerChatIds    []string
+	Threads          []BotGroupThread
+	IsExpanded       bool
+	IsUnread         bool
+	Latest           *BotGroupLatestPreview
+	CreatedAt        time.Time
+}
+
+func DefaultBotGroupDefinition() *BotGroupDefinition {
+	return &BotGroupDefinition{
+		Id:            uuid.NewString(),
+		HostDeviceKey: "local",
+		Revision:      1,
+		MaxHops:       BotGroupDefinitionDefaultMaxHops,
+		IsExpanded:    true,
+	}
+}
+
+func (b *BotGroupDefinition) GetRoomMembers(threadId string) []BotGroupMember {
+	if threadId == "" {
+		return b.Members
+	}
+	for _, v := range b.Threads {
+		if v.Id == threadId {
+			return v.Members
+		}
+	}
+	return b.Members
+}
+
+func (b *BotGroupDefinition) GetRoomFormerChatIds(threadId string) []string {
+	if threadId == "" {
+		return b.FormerChatIds
+	}
+	for _, v := range b.Threads {
+		if v.Id == threadId {
+			return v.FormerChatIds
+		}
+	}
+	return b.FormerChatIds
 }
