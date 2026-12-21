@@ -730,3 +730,96 @@ func (b *BotGroupDefinition) GetRoomFormerChatIds(threadId string) []string {
 	}
 	return b.FormerChatIds
 }
+
+type BotGroupTurnStatus string
+
+var BotGroupTurnQueued BotGroupTurnStatus = "Queued"
+var BotGroupTurnRunning BotGroupTurnStatus = "Running"
+var BotGroupTurnCompleted BotGroupTurnStatus = "Completed"
+var BotGroupTurnStopped BotGroupTurnStatus = "Stopped"
+var BotGroupTurnFailed BotGroupTurnStatus = "Failed"
+
+type BotGroupFileChange struct {
+	Path         string
+	Kind         string // "edit";
+	AddedLines   int
+	RemovedLines int
+}
+
+type BotGroupTurn struct {
+	OperationId   string
+	BotId         string
+	Source        *BotGroupMemberReference
+	BotName       string
+	BotColor      string
+	BotIcon       string
+	AgentId       string
+	ChatId        string
+	Status        BotGroupTurnStatus // BotGroupTurnQueued;
+	Reply         string
+	Error         string
+	HandedOff     []string
+	ImpactedFiles []BotGroupFileChange
+	CreatedAt     time.Time
+	CompletedAt   *time.Time
+}
+
+type BotGroupMessage struct {
+	Id                       string
+	GroupId                  string
+	ThreadId                 string
+	Sequence                 int64
+	IsOwner                  bool
+	AuthorBotId              string
+	AuthorBotName            string
+	Text                     string
+	RootRequestId            string
+	RootSequence             int64
+	HopDepth                 int
+	RequesterBotId           string
+	RequesterBotName         string
+	IsMentionHandoff         bool
+	HandoffContent           string
+	HandoffSourceOperationId string
+	PausedByHopLimit         bool
+	PausedTargetBotIds       []string
+	PausedSourceOperationId  string
+	Turns                    []BotGroupTurn
+	CreatedAt                time.Time
+}
+
+func (b *BotGroupMessage) EffectiveRootSequence() int64 {
+	if b.RootSequence > 0 {
+		return b.RootSequence
+	}
+	return b.Sequence
+}
+
+func (b *BotGroupMessage) EffectiveRootRequestId() string {
+	if b.RootRequestId != "" {
+		return b.RootRequestId
+	}
+	return b.Id
+}
+
+type BotGroupPendingDelivery struct {
+	OperationId string
+	MessageId   string
+	GroupId     string
+	ThreadId    string
+	ContextJson string //"[]";
+	CreatedAt   time.Time
+}
+
+type BotGroupsDocument struct {
+	Version int // 1;
+	Groups  []BotGroupDefinition
+}
+
+type BotGroupRoomDocument struct {
+	Version           int // 1;
+	GroupId           string
+	NextSequence      int64 // 1;
+	Messages          []BotGroupMessage
+	PendingDeliveries []BotGroupPendingDelivery
+}
