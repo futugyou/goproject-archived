@@ -1,0 +1,452 @@
+package core
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
+)
+
+const botGroupMemberIdentityPrefix string = "remote:"
+
+func CreateBotGroupMemberIdentity(hostId, botId string) string {
+	if hostId == "" {
+		return botId
+	}
+
+	encode := func(value string) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(value))
+	}
+
+	return botGroupMemberIdentityPrefix + encode(hostId) + ":" + encode(botId)
+}
+
+func TryParseBotGroupMemberIdentity(memberId string) (hostId, botId string, ok bool) {
+	if !strings.HasPrefix(memberId, botGroupMemberIdentityPrefix) {
+		return
+	}
+
+	parts := strings.Split(memberId[len(botGroupMemberIdentityPrefix):], ":")
+	if len(parts) != 2 {
+		return
+	}
+
+	decode := func(value string) (string, error) {
+		decoded, err := base64.RawURLEncoding.DecodeString(value)
+		if err != nil {
+			return "", err
+		}
+
+		return string(decoded), nil
+	}
+	var err error
+	hostId, err = decode(parts[0])
+	if err != nil {
+		return
+	}
+	botId, err = decode(parts[1])
+	if err != nil {
+		return
+	}
+
+	ok = hostId != "" && botId != "" && strings.EqualFold(CreateBotGroupMemberIdentity(hostId, botId), memberId)
+	return
+}
+
+// / <summary>Normalizes persisted or user-supplied values; returns <c>null</c> for default (follow each bot's own setting).</summary>
+func BotGroupPermissionModeNormalize(value string) BotGroupPermissionMode {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return BotGroupPermissionNull
+	}
+	switch strings.ToLower(value) {
+	case "auto", "auto_approve", "autoapprove", "full", "full_access", "fullaccess", "bypass":
+		return BotGroupPermissionAuto
+	case "accept_edits", "acceptedits":
+		return BotGroupPermissionAcceptEdits
+	case "ask":
+		return BotGroupPermissionAsk
+	case "read_only", "readonly", "plan":
+		return BotGroupPermissionReadOnly
+	default:
+		return BotGroupPermissionNull
+	}
+}
+
+func ToAgentPermissionMode(groupPermissionMode, botPermissionMode string) string {
+	effective := BotGroupPermissionModeNormalize(groupPermissionMode)
+	if effective == BotGroupPermissionNull {
+		effective = BotGroupPermissionModeNormalize(botPermissionMode)
+	}
+	switch effective {
+	case BotGroupPermissionAuto:
+		return PermissionModesFull
+	case BotGroupPermissionAcceptEdits:
+		return PermissionModesAcceptEdits
+	case BotGroupPermissionAsk:
+		return PermissionModesDefault
+	case BotGroupPermissionReadOnly:
+		return PermissionModesPlan
+	default:
+		return ""
+	}
+}
+
+func ClipReplyForHistory(fullReply string) string {
+	fullReply = strings.TrimSpace(fullReply)
+	if fullReply == "" {
+		return ""
+	}
+	if len(fullReply) <= BotGroupContextBuilderMaxSavedReplyChars {
+		return fullReply
+	}
+	return fullReply[:BotGroupContextBuilderMaxSavedReplyChars]
+}
+
+func ExtractHandoffContent(fullReply string, mentionStartIndex int) string {
+	if fullReply == "" {
+		return ""
+	}
+
+	trimmed := strings.TrimSpace(fullReply)
+	maxFullLength := BotGroupContextBuilderHandoffExcerptBefore + BotGroupContextBuilderHandoffExcerptAfter
+	if len(trimmed) <= maxFullLength {
+		return trimmed
+	}
+	leadingTrimmed := len(fullReply) - len(strings.TrimLeft(fullReply, "\n\r"))
+	adjustedAt := min(max(mentionStartIndex-leadingTrimmed, 0), len(trimmed))
+	return botGroupContextBuilderExcerpt(trimmed, adjustedAt, BotGroupContextBuilderHandoffExcerptBefore, BotGroupContextBuilderHandoffExcerptAfter)
+}
+
+func botGroupContextBuilderExcerpt(source string, at, before, after int) string {
+	if source == "" {
+		return ""
+	}
+	safeAt := min(max(at, 0), len(source))
+	from := max(0, safeAt-before)
+	to := min(len(source), safeAt+after)
+	prefix := ""
+	if from > 0 {
+		prefix = "…"
+	}
+	suffix := ""
+	if to < len(source) {
+		suffix = "…"
+	}
+	return fmt.Sprintf("%s%s%s", prefix, source[from:to], suffix)
+}
+
+func BuildIncrementalContextJson(roomMessages []BotGroupMessage, member BotGroupMember) (string, error) {
+	seenIndex := -1
+	for i := len(roomMessages) - 1; i >= 0; i-- {
+		turns := roomMessages[i].Turns
+		for t := range turns {
+			turn := turns[t]
+			if strings.EqualFold(turn.ChatId, member.ChatId) && turn.Error == "" && turn.Status != BotGroupTurnFailed {
+				seenIndex = i
+				break
+			}
+		}
+		if seenIndex != -1 {
+			break
+		}
+	}
+	entries := []BotGroupContextBuilderContextEntry{}
+	startIndex := max(seenIndex, 0)
+	for i := startIndex; i < len(roomMessages); i++ {
+		message := roomMessages[i]
+		if !(seenIndex != -1 && i == startIndex) {
+			if message.Text != "" {
+				authorKind := "bot"
+				if message.IsOwner {
+					authorKind = "owner"
+				}
+				authorName := message.AuthorBotName
+				if authorName == "" {
+					authorName = "Bot"
+				}
+				if message.IsOwner {
+					authorName = "Owner"
+				}
+				entries = append(entries, BotGroupContextBuilderContextEntry{
+					AuthorKind: authorKind,
+					AuthorId:   message.AuthorBotId,
+					AuthorName: authorName,
+					Text:       message.Text,
+				})
+			}
+		}
+		for _, turn := range message.Turns {
+			if strings.EqualFold(turn.BotId, member.BotId) {
+				continue
+			}
+			if turn.Reply == "" {
+				continue
+			}
+			entries = append(entries, BotGroupContextBuilderContextEntry{
+				AuthorKind: "bot",
+				AuthorId:   turn.BotId,
+				AuthorName: turn.BotName,
+				Text:       turn.Reply,
+			})
+		}
+	}
+
+	return FitBotGroupContextEntriesJson(entries, 0)
+}
+
+func FitBotGroupContextEntriesJson(entries []BotGroupContextBuilderContextEntry, keptTailCount int) (string, error) {
+	if len(entries) == 0 {
+		return "[]", nil
+	}
+
+	kept := max(0, min(keptTailCount, len(entries)))
+	mandatoryStart := len(entries) - kept
+
+	var scratch bytes.Buffer
+
+	type span struct {
+		offset int
+		length int
+	}
+	spans := make([]span, 0, min(len(entries), 32))
+
+	totalChars := 2 // '[' and ']'
+	includedCount := 0
+
+	// Serialize entries backwards, starting with the newest.
+	for i := len(entries) - 1; i >= 0; i-- {
+		offset := scratch.Len()
+
+		data, err := json.Marshal(entries[i])
+		if err != nil {
+			return "", err
+		}
+
+		scratch.Write(data)
+
+		byteLen := len(data)
+		entryChars := utf8.RuneCount(data)
+
+		addedChars := entryChars
+		if includedCount > 0 {
+			addedChars++ // comma
+		}
+
+		if i < mandatoryStart &&
+			totalChars+addedChars > BotGroupContextBuilderMaxContextChars {
+			break
+		}
+
+		spans = append(spans, span{
+			offset: offset,
+			length: byteLen,
+		})
+
+		totalChars += addedChars
+		includedCount++
+	}
+
+	if len(spans) == 0 {
+		return "[]", nil
+	}
+
+	// Calculate the final JSON byte length.
+	totalBytes := 2 + len(spans) - 1
+
+	for _, s := range spans {
+		totalBytes += s.length
+	}
+
+	// Assemble the final JSON in original order.
+	var output bytes.Buffer
+	output.Grow(totalBytes)
+
+	output.WriteByte('[')
+
+	src := scratch.Bytes()
+
+	for i := len(spans) - 1; i >= 0; i-- {
+		if i < len(spans)-1 {
+			output.WriteByte(',')
+		}
+
+		s := spans[i]
+		output.Write(src[s.offset : s.offset+s.length])
+	}
+
+	output.WriteByte(']')
+
+	return output.String(), nil
+}
+
+func parseEntriesJson(data string) []BotGroupContextBuilderContextEntry {
+	if strings.TrimSpace(data) == "" {
+		return nil
+	}
+
+	var entries []BotGroupContextBuilderContextEntry
+	if err := json.Unmarshal([]byte(data), &entries); err != nil {
+		return nil
+	}
+
+	for i := range entries {
+		entry := &entries[i]
+
+		if entry.AuthorKind == "" {
+			entry.AuthorKind = "bot"
+		}
+
+		if entry.AuthorName == "" {
+			entry.AuthorName = "Bot"
+		}
+	}
+
+	return entries
+}
+
+func writeEntryUtf8(buffer *bytes.Buffer, e BotGroupContextBuilderContextEntry) {
+	data, _ := json.Marshal(e)
+	buffer.Write(data)
+}
+
+func utf16CharCount(data []byte) int {
+	return len(utf16.Encode([]rune(string(data))))
+}
+
+func measureSingleEntryArrayChars(buffer *bytes.Buffer, authorKind, authorId, authorName, text string) int {
+	buffer.Reset()
+	writeEntryUtf8(buffer, BotGroupContextBuilderContextEntry{
+		AuthorKind: authorKind,
+		AuthorId:   authorId,
+		AuthorName: authorName,
+		Text:       text,
+	})
+	return 2 + utf16CharCount(buffer.Bytes())
+}
+
+func WithNamingReply(baseContextJson string, speaker BotGroupTurn, fullReply string, mentionStartIndex int) (string, error) {
+	entries := parseEntriesJson(baseContextJson)
+	before := BotGroupContextBuilderHandoffExcerptBefore
+	after := BotGroupContextBuilderHandoffExcerptAfter
+	text := botGroupContextBuilderExcerpt(fullReply, mentionStartIndex, before, after)
+	var probeBuffer bytes.Buffer
+	probeBuffer.Grow(4096)
+	for measureSingleEntryArrayChars(&probeBuffer, "bot", speaker.BotId, speaker.BotName, text) > BotGroupContextBuilderMaxContextChars && (before > 64 || after > 64) {
+		before /= 2
+		after /= 2
+		text = botGroupContextBuilderExcerpt(fullReply, mentionStartIndex, before, after)
+	}
+
+	existingIdx := slices.IndexFunc(entries, func(e BotGroupContextBuilderContextEntry) bool {
+		return e.AuthorKind == "bot" && strings.EqualFold(e.AuthorId, speaker.BotId) && strings.EqualFold(e.Text, text)
+	})
+
+	if existingIdx >= 0 {
+		return FitBotGroupContextEntriesJson(entries, len(entries)-existingIdx)
+	}
+
+	entries = append(entries, BotGroupContextBuilderContextEntry{
+		AuthorKind: "bot",
+		AuthorId:   speaker.BotId,
+		AuthorName: speaker.BotName,
+		Text:       text,
+	})
+	return FitBotGroupContextEntriesJson(entries, 1)
+}
+
+func BuildTurnPromptEnvelope(groupName, selfBotName string, memberNames []string, incrementalContextJson string, message BotGroupMessage, originalOwnerMessage *BotGroupMessage) string {
+	sb := strings.Builder{}
+	sb.Grow(len(incrementalContextJson) + 512)
+
+	sb.WriteString("[Octopus Bot Group: ")
+	sb.WriteString(groupName)
+	sb.WriteString(" | You are @")
+	sb.WriteString(selfBotName)
+	sb.WriteString(" | Members: ")
+	for i := range memberNames {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString("@")
+		sb.WriteString(memberNames[i])
+	}
+	sb.WriteString("]\n")
+	sb.WriteString("Rules: Answer concisely as your role in this group. To hand off a follow-up to another member, address them with @MemberName outside code blocks. Do not address yourself or @everyone.\n")
+
+	if incrementalContextJson != "" && incrementalContextJson != "[]" {
+		sb.WriteString("\n<quoted_room_history>\n")
+		sb.WriteString(incrementalContextJson)
+		sb.WriteString("\n</quoted_room_history>\n")
+	}
+
+	sb.WriteString("\n")
+	if message.IsMentionHandoff && message.RequesterBotName != "" {
+		sb.WriteString("[Handoff from @")
+		sb.WriteString(message.RequesterBotName)
+		sb.WriteString("]\n")
+		if originalOwnerMessage != nil && originalOwnerMessage.Text != "" {
+			sb.WriteString("Original owner request: ")
+			sb.WriteString(originalOwnerMessage.Text)
+			sb.WriteString("\n")
+		}
+		sb.WriteString("Read the quoted room history above (especially the message mentioning you) and respond directly.\n")
+	} else {
+		sb.WriteString("[Message from Owner]\n")
+		sb.WriteString(message.Text)
+		sb.WriteString("\n")
+	}
+
+	return strings.TrimRight(sb.String(), "\r\n")
+}
+
+type BotGroupMentionMatch string
+
+var BotGroupMentionMember BotGroupMentionMatch = "Member"
+var BotGroupMentionEveryone BotGroupMentionMatch = "Everyone"
+var BotGroupMentionAmbiguous BotGroupMentionMatch = "Ambiguous"
+var BotGroupMentionNone BotGroupMentionMatch = "None"
+
+type BotGroupNamedMember struct {
+	Id   string
+	Name string
+}
+
+type BotGroupMention struct {
+	Start   int
+	End     int
+	Leading bool
+	Match   BotGroupMentionMatch
+	Ids     []string
+}
+
+type BotGroupMentionSegment struct {
+	Text      string
+	IsMention bool
+}
+
+type BotGroupAudienceError string
+
+var BotGroupAudienceNone BotGroupAudienceError = "None"
+var BotGroupAudienceAmbiguousMention BotGroupAudienceError = "AmbiguousMention"
+var BotGroupAudienceUnknownLeadingMention BotGroupAudienceError = "UnknownLeadingMention"
+var BotGroupAudienceDefaultReplierNotMember BotGroupAudienceError = "DefaultReplierNotMember"
+
+type BotGroupAudienceResult struct {
+	BotIds             []string
+	AddressedByMention bool
+	Error              BotGroupAudienceError
+}
+
+func (b *BotGroupAudienceResult) IsValid() bool {
+	return b.Error == BotGroupAudienceNone
+}
+
+type BotGroupReplyMention struct {
+	BotId string
+	Start int
+}
