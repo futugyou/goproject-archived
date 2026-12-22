@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -834,10 +836,10 @@ const BotGroupContextBuilderHandoffExcerptBefore = 1_000
 const BotGroupContextBuilderHandoffExcerptAfter = 3_000
 
 type BotGroupContextBuilderContextEntry struct {
-	AuthorKind string
-	AuthorId   string
-	AuthorName string
-	Text       string
+	AuthorKind string `json:"authorKind"`
+	AuthorId   string `json:"authorId"`
+	AuthorName string `json:"authorName"`
+	Text       string `json:"text"`
 }
 
 func ClipReplyForHistory(fullReply string) string {
@@ -888,7 +890,7 @@ func BuildIncrementalContextJson(roomMessages []BotGroupMessage, member BotGroup
 	seenIndex := -1
 	for i := len(roomMessages) - 1; i >= 0; i-- {
 		turns := roomMessages[i].Turns
-		for t := 0; t < len(turns); t++ {
+		for t := range turns {
 			turn := turns[t]
 			if strings.EqualFold(turn.ChatId, member.ChatId) && turn.Error == "" && turn.Status != BotGroupTurnFailed {
 				seenIndex = i
@@ -1026,4 +1028,79 @@ func FitBotGroupContextEntriesJson(entries []BotGroupContextBuilderContextEntry,
 	output.WriteByte(']')
 
 	return output.String(), nil
+}
+
+func parseEntriesJson(data string) []BotGroupContextBuilderContextEntry {
+	if strings.TrimSpace(data) == "" {
+		return nil
+	}
+
+	var entries []BotGroupContextBuilderContextEntry
+	if err := json.Unmarshal([]byte(data), &entries); err != nil {
+		return nil
+	}
+
+	for i := range entries {
+		entry := &entries[i]
+
+		if entry.AuthorKind == "" {
+			entry.AuthorKind = "bot"
+		}
+
+		if entry.AuthorName == "" {
+			entry.AuthorName = "Bot"
+		}
+	}
+
+	return entries
+}
+
+func writeEntryUtf8(buffer *bytes.Buffer, e BotGroupContextBuilderContextEntry) {
+	data, _ := json.Marshal(e)
+	buffer.Write(data)
+}
+
+func utf16CharCount(data []byte) int {
+	return len(utf16.Encode([]rune(string(data))))
+}
+
+func measureSingleEntryArrayChars(buffer *bytes.Buffer, authorKind, authorId, authorName, text string) int {
+	buffer.Reset()
+	writeEntryUtf8(buffer, BotGroupContextBuilderContextEntry{
+		AuthorKind: authorKind,
+		AuthorId:   authorId,
+		AuthorName: authorName,
+		Text:       text,
+	})
+	return 2 + utf16CharCount(buffer.Bytes())
+}
+
+func WithNamingReply(baseContextJson string, speaker BotGroupTurn, fullReply string, mentionStartIndex int) (string, error) {
+	entries := parseEntriesJson(baseContextJson)
+	before := BotGroupContextBuilderHandoffExcerptBefore
+	after := BotGroupContextBuilderHandoffExcerptAfter
+	text := botGroupContextBuilderExcerpt(fullReply, mentionStartIndex, before, after)
+	var probeBuffer bytes.Buffer
+	probeBuffer.Grow(4096)
+	for measureSingleEntryArrayChars(&probeBuffer, "bot", speaker.BotId, speaker.BotName, text) > BotGroupContextBuilderMaxContextChars && (before > 64 || after > 64) {
+		before /= 2
+		after /= 2
+		text = botGroupContextBuilderExcerpt(fullReply, mentionStartIndex, before, after)
+	}
+
+	existingIdx := slices.IndexFunc(entries, func(e BotGroupContextBuilderContextEntry) bool {
+		return e.AuthorKind == "bot" && strings.EqualFold(e.AuthorId, speaker.BotId) && strings.EqualFold(e.Text, text)
+	})
+
+	if existingIdx >= 0 {
+		return FitBotGroupContextEntriesJson(entries, len(entries)-existingIdx)
+	}
+
+	entries = append(entries, BotGroupContextBuilderContextEntry{
+		AuthorKind: "bot",
+		AuthorId:   speaker.BotId,
+		AuthorName: speaker.BotName,
+		Text:       text,
+	})
+	return FitBotGroupContextEntriesJson(entries, 1)
 }
