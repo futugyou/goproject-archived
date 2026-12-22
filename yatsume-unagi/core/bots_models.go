@@ -1104,3 +1104,48 @@ func WithNamingReply(baseContextJson string, speaker BotGroupTurn, fullReply str
 	})
 	return FitBotGroupContextEntriesJson(entries, 1)
 }
+
+func BuildTurnPromptEnvelope(groupName, selfBotName string, memberNames []string, incrementalContextJson string, message BotGroupMessage, originalOwnerMessage *BotGroupMessage) string {
+	sb := strings.Builder{}
+	sb.Grow(len(incrementalContextJson) + 512)
+
+	sb.WriteString("[Octopus Bot Group: ")
+	sb.WriteString(groupName)
+	sb.WriteString(" | You are @")
+	sb.WriteString(selfBotName)
+	sb.WriteString(" | Members: ")
+	for i := range memberNames {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString("@")
+		sb.WriteString(memberNames[i])
+	}
+	sb.WriteString("]\n")
+	sb.WriteString("Rules: Answer concisely as your role in this group. To hand off a follow-up to another member, address them with @MemberName outside code blocks. Do not address yourself or @everyone.\n")
+
+	if incrementalContextJson != "" && incrementalContextJson != "[]" {
+		sb.WriteString("\n<quoted_room_history>\n")
+		sb.WriteString(incrementalContextJson)
+		sb.WriteString("\n</quoted_room_history>\n")
+	}
+
+	sb.WriteString("\n")
+	if message.IsMentionHandoff && message.RequesterBotName != "" {
+		sb.WriteString("[Handoff from @")
+		sb.WriteString(message.RequesterBotName)
+		sb.WriteString("]\n")
+		if originalOwnerMessage != nil && originalOwnerMessage.Text != "" {
+			sb.WriteString("Original owner request: ")
+			sb.WriteString(originalOwnerMessage.Text)
+			sb.WriteString("\n")
+		}
+		sb.WriteString("Read the quoted room history above (especially the message mentioning you) and respond directly.\n")
+	} else {
+		sb.WriteString("[Message from Owner]\n")
+		sb.WriteString(message.Text)
+		sb.WriteString("\n")
+	}
+
+	return strings.TrimRight(sb.String(), "\r\n")
+}
