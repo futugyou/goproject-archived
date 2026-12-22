@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/base64"
+	"fmt"
 	"strings"
 	"time"
 
@@ -822,4 +823,60 @@ type BotGroupRoomDocument struct {
 	NextSequence      int64 // 1;
 	Messages          []BotGroupMessage
 	PendingDeliveries []BotGroupPendingDelivery
+}
+
+const BotGroupContextBuilderMaxContextChars = 24_000
+const BotGroupContextBuilderMaxSavedReplyChars = 16_000
+const BotGroupContextBuilderHandoffExcerptBefore = 1_000
+const BotGroupContextBuilderHandoffExcerptAfter = 3_000
+
+type BotGroupContextBuilderContextEntry struct {
+	AuthorKind string
+	AuthorId   string
+	AuthorName string
+	Text       string
+}
+
+func ClipReplyForHistory(fullReply string) string {
+	fullReply = strings.TrimSpace(fullReply)
+	if fullReply == "" {
+		return ""
+	}
+	if len(fullReply) <= BotGroupContextBuilderMaxSavedReplyChars {
+		return fullReply
+	}
+	return fullReply[:BotGroupContextBuilderMaxSavedReplyChars]
+}
+
+func ExtractHandoffContent(fullReply string, mentionStartIndex int) string {
+	if fullReply == "" {
+		return ""
+	}
+
+	trimmed := strings.TrimSpace(fullReply)
+	maxFullLength := BotGroupContextBuilderHandoffExcerptBefore + BotGroupContextBuilderHandoffExcerptAfter
+	if len(trimmed) <= maxFullLength {
+		return trimmed
+	}
+	leadingTrimmed := len(fullReply) - len(strings.TrimLeft(fullReply, "\n\r"))
+	adjustedAt := min(max(mentionStartIndex-leadingTrimmed, 0), len(trimmed))
+	return botGroupContextBuilderExcerpt(trimmed, adjustedAt, BotGroupContextBuilderHandoffExcerptBefore, BotGroupContextBuilderHandoffExcerptAfter)
+}
+
+func botGroupContextBuilderExcerpt(source string, at, before, after int) string {
+	if source == "" {
+		return ""
+	}
+	safeAt := min(max(at, 0), len(source))
+	from := max(0, safeAt-before)
+	to := min(len(source), safeAt+after)
+	prefix := ""
+	if from > 0 {
+		prefix = "…"
+	}
+	suffix := ""
+	if to < len(source) {
+		suffix = "…"
+	}
+	return fmt.Sprintf("%s%s%s", prefix, source[from:to], suffix)
 }
