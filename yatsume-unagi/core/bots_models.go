@@ -1,10 +1,13 @@
 package core
 
 import (
+	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -879,4 +882,148 @@ func botGroupContextBuilderExcerpt(source string, at, before, after int) string 
 		suffix = "…"
 	}
 	return fmt.Sprintf("%s%s%s", prefix, source[from:to], suffix)
+}
+
+func BuildIncrementalContextJson(roomMessages []BotGroupMessage, member BotGroupMember) (string, error) {
+	seenIndex := -1
+	for i := len(roomMessages) - 1; i >= 0; i-- {
+		turns := roomMessages[i].Turns
+		for t := 0; t < len(turns); t++ {
+			turn := turns[t]
+			if strings.EqualFold(turn.ChatId, member.ChatId) && turn.Error == "" && turn.Status != BotGroupTurnFailed {
+				seenIndex = i
+				break
+			}
+		}
+		if seenIndex != -1 {
+			break
+		}
+	}
+	entries := []BotGroupContextBuilderContextEntry{}
+	startIndex := max(seenIndex, 0)
+	for i := startIndex; i < len(roomMessages); i++ {
+		message := roomMessages[i]
+		if !(seenIndex != -1 && i == startIndex) {
+			if message.Text != "" {
+				authorKind := "bot"
+				if message.IsOwner {
+					authorKind = "owner"
+				}
+				authorName := message.AuthorBotName
+				if authorName == "" {
+					authorName = "Bot"
+				}
+				if message.IsOwner {
+					authorName = "Owner"
+				}
+				entries = append(entries, BotGroupContextBuilderContextEntry{
+					AuthorKind: authorKind,
+					AuthorId:   message.AuthorBotId,
+					AuthorName: authorName,
+					Text:       message.Text,
+				})
+			}
+		}
+		for _, turn := range message.Turns {
+			if strings.EqualFold(turn.BotId, member.BotId) {
+				continue
+			}
+			if turn.Reply == "" {
+				continue
+			}
+			entries = append(entries, BotGroupContextBuilderContextEntry{
+				AuthorKind: "bot",
+				AuthorId:   turn.BotId,
+				AuthorName: turn.BotName,
+				Text:       turn.Reply,
+			})
+		}
+	}
+
+	return FitBotGroupContextEntriesJson(entries, 0)
+}
+
+func FitBotGroupContextEntriesJson(entries []BotGroupContextBuilderContextEntry, keptTailCount int) (string, error) {
+	if len(entries) == 0 {
+		return "[]", nil
+	}
+
+	kept := max(0, min(keptTailCount, len(entries)))
+	mandatoryStart := len(entries) - kept
+
+	var scratch bytes.Buffer
+
+	type span struct {
+		offset int
+		length int
+	}
+	spans := make([]span, 0, min(len(entries), 32))
+
+	totalChars := 2 // '[' and ']'
+	includedCount := 0
+
+	// Serialize entries backwards, starting with the newest.
+	for i := len(entries) - 1; i >= 0; i-- {
+		offset := scratch.Len()
+
+		data, err := json.Marshal(entries[i])
+		if err != nil {
+			return "", err
+		}
+
+		scratch.Write(data)
+
+		byteLen := len(data)
+		entryChars := utf8.RuneCount(data)
+
+		addedChars := entryChars
+		if includedCount > 0 {
+			addedChars++ // comma
+		}
+
+		if i < mandatoryStart &&
+			totalChars+addedChars > BotGroupContextBuilderMaxContextChars {
+			break
+		}
+
+		spans = append(spans, span{
+			offset: offset,
+			length: byteLen,
+		})
+
+		totalChars += addedChars
+		includedCount++
+	}
+
+	if len(spans) == 0 {
+		return "[]", nil
+	}
+
+	// Calculate the final JSON byte length.
+	totalBytes := 2 + len(spans) - 1
+
+	for _, s := range spans {
+		totalBytes += s.length
+	}
+
+	// Assemble the final JSON in original order.
+	var output bytes.Buffer
+	output.Grow(totalBytes)
+
+	output.WriteByte('[')
+
+	src := scratch.Bytes()
+
+	for i := len(spans) - 1; i >= 0; i-- {
+		if i < len(spans)-1 {
+			output.WriteByte(',')
+		}
+
+		s := spans[i]
+		output.Write(src[s.offset : s.offset+s.length])
+	}
+
+	output.WriteByte(']')
+
+	return output.String(), nil
 }
