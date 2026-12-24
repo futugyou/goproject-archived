@@ -636,3 +636,91 @@ func FindBotGroupMentions(text string, members []BotGroupNamedMember, everyoneId
 	}
 	return mentions
 }
+
+func resolveReplyModeFallback(replyMode BotGroupReplyMode, everyone []string, strictDefaultBot bool) BotGroupAudienceResult {
+	switch replyMode.Kind {
+	case BotGroupReplyModeAll:
+		return BotGroupAudienceResult{
+			BotIds: everyone,
+		}
+	case BotGroupReplyModeBot:
+		if replyMode.BotId != "" && slices.Contains(everyone, replyMode.BotId) {
+			return BotGroupAudienceResult{
+				BotIds: []string{replyMode.BotId},
+			}
+		}
+		if strictDefaultBot {
+			return BotGroupAudienceResult{
+				BotIds: []string{},
+				Error:  BotGroupAudienceDefaultReplierNotMember,
+			}
+		}
+		return BotGroupAudienceResult{
+			BotIds: []string{},
+		}
+	default:
+		return BotGroupAudienceResult{
+			BotIds: []string{},
+		}
+	}
+}
+
+func ResolveAudience(text string, replyMode BotGroupReplyMode, members []BotGroupNamedMember) BotGroupAudienceResult {
+	masked := BotGroupMentionBlankMatches(BotGroupMentionBlankMatches(text, FileReferenceRegex), UnaddressedProseRegex)
+	everyone := []string{}
+	for _, v := range members {
+		everyone = append(everyone, v.Id)
+	}
+
+	mentions := FindBotGroupMentions(masked, members, everyone, false)
+
+	hasAmbiguous := false
+	hasUnknownLeadingMention := false
+	for _, v := range mentions {
+		if v.Match == BotGroupMentionAmbiguous {
+			hasAmbiguous = true
+			break
+		}
+	}
+	if hasAmbiguous {
+		return BotGroupAudienceResult{
+			AddressedByMention: true,
+			Error:              BotGroupAudienceAmbiguousMention,
+		}
+	}
+
+	for _, v := range mentions {
+		if v.Leading && v.Match == BotGroupMentionNone {
+			hasUnknownLeadingMention = true
+			break
+		}
+	}
+	if hasUnknownLeadingMention {
+		return BotGroupAudienceResult{
+			AddressedByMention: true,
+			Error:              BotGroupAudienceUnknownLeadingMention,
+		}
+	}
+	targets := make([]string, 0)
+	seen := make(map[string]struct{})
+
+	for _, v := range mentions {
+		for _, id := range v.Ids {
+			if _, ok := seen[id]; ok {
+				continue
+			}
+
+			seen[id] = struct{}{}
+			targets = append(targets, id)
+		}
+	}
+
+	if len(targets) > 0 {
+		return BotGroupAudienceResult{
+			BotIds:             targets,
+			AddressedByMention: true,
+		}
+	}
+
+	return resolveReplyModeFallback(replyMode, everyone, true)
+}
