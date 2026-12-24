@@ -825,3 +825,72 @@ func ExtractReplyMentions(replyMarkdown string, members []BotGroupNamedMember, s
 	}
 	return result
 }
+
+func SplitDisplaySegments(text string, memberNames []string, includeEveryone *bool) []BotGroupMentionSegment {
+	if text == "" {
+		return []BotGroupMentionSegment{}
+	}
+	if includeEveryone == nil {
+		includeEveryone = new(true)
+	}
+
+	names := []BotGroupNamedMember{}
+	seen := make(map[string]struct{})
+
+	for _, id := range memberNames {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+
+		seen[id] = struct{}{}
+		names = append(names, BotGroupNamedMember{
+			Id:   id,
+			Name: id,
+		})
+	}
+
+	mentions := FindBotGroupMentions(text, names, nil, false)
+	segments := []BotGroupMentionSegment{}
+	cursor := 0
+	for _, m := range mentions {
+		if m.Match == BotGroupMentionNone || (m.Match == BotGroupMentionEveryone && !*includeEveryone) {
+			continue
+		}
+		if m.Start > cursor {
+			segments = append(segments, BotGroupMentionSegment{
+				Text: text[cursor:m.Start],
+			})
+		}
+
+		segments = append(segments, BotGroupMentionSegment{
+			Text:      text[cursor:m.Start],
+			IsMention: true,
+		})
+		cursor = m.End
+	}
+	if cursor < len(text) {
+		segments = append(segments, BotGroupMentionSegment{
+			Text: text[cursor:],
+		})
+	}
+	return segments
+}
+
+func PrependReplyMention(botId, draft string, members []BotGroupNamedMember) string {
+	var bot *BotGroupNamedMember
+	for _, v := range members {
+		if strings.EqualFold(v.Id, botId) {
+			bot = &v
+			break
+		}
+	}
+
+	if bot == nil {
+		return draft
+	}
+	prefix := fmt.Sprintf("@%s ", bot.Name)
+	if strings.HasPrefix(draft, prefix) {
+		return draft
+	}
+	return prefix + draft
+}
