@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -449,4 +451,188 @@ func (b *BotGroupAudienceResult) IsValid() bool {
 type BotGroupReplyMention struct {
 	BotId string
 	Start int
+}
+
+var (
+	MentionStartRegex = regexp.MustCompile(
+		`(^|[^\p{L}\p{N}_.@])@`,
+	)
+
+	MentionEndRegex = regexp.MustCompile(
+		`^($|[\t-\r \x{0085}\p{Z},:;!?)\]}>，。、：；！？）]|\.([\t-\r \x{0085}\p{Z}]|$))`,
+	)
+
+	LeadingGapRegex = regexp.MustCompile(
+		`^[\t-\r \x{0085}\p{Z},:!?，、：]*$`,
+	)
+
+	UnknownTokenRegex = regexp.MustCompile(
+		`^@[^\t-\r \x{0085}\p{Z}@]*`,
+	)
+
+	QuotedRoomHistoryRegex = regexp.MustCompile(
+		`<quoted_room_history>[\s\S]*?(</quoted_room_history>|$)`,
+	)
+
+	UnaddressedProseRegex = regexp.MustCompile(
+		"(?m)```[\\s\\S]*?(```|\\z)|~~~[\\s\\S]*?(~~~|\\z)|`[^`\\n]*`|^[ \\t]*>.*$|“[^”]*”|\"[^\"\\n]*\"",
+	)
+
+	FileReferenceRegex = regexp.MustCompile(
+		`@"[^"\n]+"|@([\\/~]|[a-zA-Z]:[\\/])[^\t-\r \x{0085}\p{Z}]*`,
+	)
+
+	MarkdownCodeAndQuotesRegex = regexp.MustCompile(
+		"(?m)```[\\s\\S]*?(```|\\z)|~~~[\\s\\S]*?(~~~|\\z)|`[^`\\n]*`|^[ \\t]*>.*$",
+	)
+
+	QuotedStringsRegex = regexp.MustCompile(
+		`“[^”]*”|"[^"\n]*"`,
+	)
+)
+
+func BotGroupMentionBlankMatches(text string, pattern *regexp.Regexp) string {
+	if text == "" {
+		return ""
+	}
+
+	return pattern.ReplaceAllStringFunc(text, func(val string) string {
+		sb := &strings.Builder{}
+		sb.Grow(len(val))
+		for _, ch := range val {
+			if ch == '\n' {
+				sb.WriteRune('\n')
+			} else {
+				sb.WriteRune(' ')
+			}
+		}
+		return sb.String()
+	})
+}
+
+func IsReplyMentionEnd(s string) bool {
+	if s == "" {
+		return true
+	}
+
+	r := []rune(s)[0]
+
+	return !unicode.IsLetter(r) &&
+		!unicode.IsNumber(r) &&
+		r != '_'
+}
+
+const everyoneToken = "@everyone"
+
+func FindBotGroupMentions(text string, members []BotGroupNamedMember, everyoneIds []string, isReplyContext bool) []BotGroupMention {
+	if text == "" || !strings.Contains(text, "@") {
+		return []BotGroupMention{}
+	}
+
+	nameEnd := func(text string) bool {
+		return MentionEndRegex.MatchString(text)
+	}
+	if isReplyContext {
+		nameEnd = IsReplyMentionEnd
+	}
+	mentions := []BotGroupMention{}
+	leadingEnd := 0
+
+	matches := MentionStartRegex.FindAllStringSubmatchIndex(text, -1)
+
+	for _, match := range matches {
+		// match[0], match[1]：整个匹配的字节起止位置
+		// match[2], match[3]：第一个捕获组的字节起止位置
+
+		start := match[0]
+		if match[2] >= 0 {
+			start += match[3] - match[2]
+		}
+		if len(mentions) > 0 && start < mentions[len(mentions)-1].End {
+			continue
+		}
+
+		rest := text[start:]
+		leading := false
+		if leadingEnd >= 0 && leadingEnd <= start {
+			leading = LeadingGapRegex.MatchString(text[leadingEnd:start])
+		}
+
+		matchedMembers := []BotGroupNamedMember{}
+		longest := 0
+		for _, member := range members {
+			if member.Name == "" {
+				continue
+			}
+			nameLen := len(member.Name)
+			if len(rest) < 1+nameLen {
+				continue
+			}
+			if rest[1:] != member.Name {
+				continue
+			}
+
+			if !nameEnd(rest[(1 + nameLen):]) {
+				continue
+			}
+
+			if nameLen > longest {
+				longest = nameLen
+				matchedMembers = []BotGroupNamedMember{}
+				matchedMembers = append(matchedMembers, member)
+			} else if nameLen == longest {
+				matchedMembers = append(matchedMembers, member)
+			}
+		}
+
+		isBroadcast := strings.HasPrefix(rest, everyoneToken) && nameEnd(rest[len(everyoneToken):])
+		clash := isBroadcast && longest == len(everyoneToken)-1
+
+		var mention BotGroupMention
+		if isBroadcast && len(matchedMembers) == 0 {
+			mention = BotGroupMention{
+				Start:   start,
+				End:     start + len(everyoneToken),
+				Leading: leading,
+				Match:   BotGroupMentionEveryone,
+				Ids:     everyoneIds,
+			}
+		} else if len(matchedMembers) > 0 {
+			matchKind := BotGroupMentionMember
+			if len(matchedMembers) > 1 || clash {
+				matchKind = BotGroupMentionAmbiguous
+			}
+			ids := []string{}
+			for _, v := range matchedMembers {
+				ids = append(ids, v.Id)
+			}
+			mention = BotGroupMention{
+				Start:   start,
+				End:     start + 1 + longest,
+				Leading: leading,
+				Match:   matchKind,
+				Ids:     ids,
+			}
+		} else {
+			unknownMatch := UnknownTokenRegex.FindStringSubmatch(rest)
+			lenght := 1
+			if len(unknownMatch) > 0 {
+				lenght = len(unknownMatch)
+			}
+			mention = BotGroupMention{
+				Start:   start,
+				End:     start + lenght,
+				Leading: leading,
+				Match:   BotGroupMentionNone,
+			}
+		}
+
+		mentions = append(mentions, mention)
+		if leading {
+			leadingEnd = mention.End
+		} else {
+			leadingEnd = -1
+		}
+	}
+	return mentions
 }
