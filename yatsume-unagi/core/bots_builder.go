@@ -724,3 +724,104 @@ func ResolveAudience(text string, replyMode BotGroupReplyMode, members []BotGrou
 
 	return resolveReplyModeFallback(replyMode, everyone, true)
 }
+
+func ResolveDraftAudience(draft string, replyMode BotGroupReplyMode, members []BotGroupNamedMember) BotGroupAudienceResult {
+	masked := BotGroupMentionBlankMatches(BotGroupMentionBlankMatches(draft, FileReferenceRegex), UnaddressedProseRegex)
+	everyone := []string{}
+	for _, v := range members {
+		everyone = append(everyone, v.Id)
+	}
+	mentions := []BotGroupMention{}
+	for _, v := range FindBotGroupMentions(masked, members, everyone, false) {
+		if !(v.Match == BotGroupMentionNone && v.End == len(masked)) {
+			mentions = append(mentions, v)
+		}
+	}
+
+	hasAmbiguousMention := false
+	hasUnknownLeadingMention := false
+	for _, v := range mentions {
+		if v.Match == BotGroupMentionAmbiguous {
+			hasAmbiguousMention = true
+			break
+		}
+	}
+	if hasAmbiguousMention {
+		return BotGroupAudienceResult{
+			AddressedByMention: true,
+			Error:              BotGroupAudienceAmbiguousMention,
+		}
+	}
+
+	for _, v := range mentions {
+		if v.Leading && v.Match == BotGroupMentionNone {
+			hasUnknownLeadingMention = true
+			break
+		}
+	}
+	if hasUnknownLeadingMention {
+		return BotGroupAudienceResult{
+			AddressedByMention: true,
+			Error:              BotGroupAudienceUnknownLeadingMention,
+		}
+	}
+	targets := make([]string, 0)
+	seen := make(map[string]struct{})
+
+	for _, v := range mentions {
+		for _, id := range v.Ids {
+			if _, ok := seen[id]; ok {
+				continue
+			}
+
+			seen[id] = struct{}{}
+			targets = append(targets, id)
+		}
+	}
+
+	if len(targets) > 0 {
+		return BotGroupAudienceResult{
+			BotIds:             targets,
+			AddressedByMention: true,
+		}
+	}
+
+	return resolveReplyModeFallback(replyMode, everyone, false)
+}
+
+func ExtractReplyMentions(replyMarkdown string, members []BotGroupNamedMember, speakerBotId string) []BotGroupReplyMention {
+	if replyMarkdown == "" || !strings.Contains(replyMarkdown, "@") {
+		return []BotGroupReplyMention{}
+	}
+
+	masked := BotGroupMentionBlankMatches(replyMarkdown, QuotedRoomHistoryRegex)
+	masked = BotGroupMentionBlankMatches(masked, MarkdownCodeAndQuotesRegex)
+	masked = BotGroupMentionBlankMatches(masked, FileReferenceRegex)
+	masked = BotGroupMentionBlankMatches(masked, QuotedStringsRegex)
+
+	everyone := []string{}
+	for _, v := range members {
+		everyone = append(everyone, v.Id)
+	}
+
+	mentions := FindBotGroupMentions(masked, members, everyone, true)
+	result := []BotGroupReplyMention{}
+	seen := make(map[string]struct{})
+	for _, mention := range mentions {
+		if mention.Match != BotGroupMentionMember || len(mention.Ids) != 1 {
+			continue
+		}
+		targetId := mention.Ids[0]
+		if strings.EqualFold(targetId, speakerBotId) {
+			continue
+		}
+
+		if _, ok := seen[targetId]; !ok {
+			result = append(result, BotGroupReplyMention{
+				BotId: targetId,
+				Start: mention.Start,
+			})
+		}
+	}
+	return result
+}
