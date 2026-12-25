@@ -1,6 +1,7 @@
 package core
 
 import (
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -601,6 +602,7 @@ type BotGroupDefinition struct {
 	ReplyMode        BotGroupReplyMode
 	MaxHops          int
 	PermissionMode   string
+	CollabMode       BotGroupCollabMode
 	Members          []BotGroupMember
 	FormerChatIds    []string
 	Threads          []BotGroupThread
@@ -617,6 +619,7 @@ func DefaultBotGroupDefinition() *BotGroupDefinition {
 		Revision:      1,
 		MaxHops:       BotGroupDefinitionDefaultMaxHops,
 		IsExpanded:    true,
+		CollabMode:    BotGroupCollabOrchestratorLed,
 	}
 }
 
@@ -747,4 +750,306 @@ type BotGroupContextBuilderContextEntry struct {
 	AuthorId   string `json:"authorId"`
 	AuthorName string `json:"authorName"`
 	Text       string `json:"text"`
+}
+
+// Execution scope allowed or requested for a cross-host Bot task delegation.
+type BotDelegationScope int
+
+const (
+	BotDelegationScopeReadOnly BotDelegationScope = iota
+	BotDelegationScopeWorkspace
+	BotDelegationScopeCustom
+)
+
+// Lifecycle state of a cross-host delegated Bot task.
+type BotDelegationTaskStatus int
+
+const (
+	BotDelegationTaskStatusPendingAuthorization BotDelegationTaskStatus = iota
+	BotDelegationTaskStatusQueued
+	BotDelegationTaskStatusRunning
+	BotDelegationTaskStatusCompleted
+	BotDelegationTaskStatusFailed
+	BotDelegationTaskStatusRejected
+	BotDelegationTaskStatusCanceled
+)
+
+// Direction of a cross-host delegation audit event.
+type BotDelegationDirection int
+
+const (
+	BotDelegationDirectionOutbound BotDelegationDirection = iota
+	BotDelegationDirectionInbound
+)
+
+// Immutable audit action recorded for cross-host delegation events and grant changes.
+type BotDelegationAuditAction int
+
+const (
+	BotDelegationAuditActionRequested BotDelegationAuditAction = iota
+	BotDelegationAuditActionAuthorized
+	BotDelegationAuditActionRejected
+	BotDelegationAuditActionStarted
+	BotDelegationAuditActionCompleted
+	BotDelegationAuditActionFailed
+	BotDelegationAuditActionCanceled
+	BotDelegationAuditActionResultReturned
+	BotDelegationAuditActionGrantCreated
+	BotDelegationAuditActionGrantRevoked
+)
+
+// Reachability and authorization classification for a paired remote host Bot.
+type RemoteBotDiscoveryStatus int
+
+const (
+	RemoteBotDiscoveryStatusAuthorized RemoteBotDiscoveryStatus = iota
+	RemoteBotDiscoveryStatusUnauthorized
+	RemoteBotDiscoveryStatusHostOffline
+	RemoteBotDiscoveryStatusUnsupported
+
+	// This computer has no connection to the host and must not open one by itself.
+	RemoteBotDiscoveryStatusHostNotConnected
+)
+
+// Explicit owner authorization rule permitting a source Bot to delegate tasks
+// to a target Bot on another host.
+type BotDelegationGrant struct {
+	ID               string             `json:"id"`
+	SourceHostID     string             `json:"sourceHostId"`
+	SourceBotID      string             `json:"sourceBotId"`
+	TargetHostID     string             `json:"targetHostId"`
+	TargetBotID      string             `json:"targetBotId"`
+	AllowedScope     BotDelegationScope `json:"allowedScope"`
+	ScopeDescription string             `json:"scopeDescription"`
+	CreatedAt        time.Time          `json:"createdAt"`
+	ExpiresAt        *time.Time         `json:"expiresAt"`
+	RevokedAt        *time.Time         `json:"revokedAt"`
+	Note             string             `json:"note"`
+}
+
+func NewBotDelegationGrant() BotDelegationGrant {
+	return BotDelegationGrant{
+		ID:           newID(),
+		SourceHostID: "local",
+		AllowedScope: BotDelegationScopeReadOnly,
+		CreatedAt:    time.Now().UTC(),
+	}
+}
+
+// IsActive reports whether the grant is currently active.
+func (g BotDelegationGrant) IsActive() bool {
+	return g.IsActiveAt(time.Now())
+}
+
+func (g BotDelegationGrant) IsActiveAt(now time.Time) bool {
+	return g.RevokedAt == nil &&
+		(g.ExpiresAt == nil || g.ExpiresAt.After(now))
+}
+
+func (g BotDelegationGrant) AllowsScope(requestedScope BotDelegationScope) bool {
+	switch g.AllowedScope {
+	case BotDelegationScopeWorkspace:
+		return requestedScope == BotDelegationScopeReadOnly ||
+			requestedScope == BotDelegationScopeWorkspace
+
+	case BotDelegationScopeReadOnly:
+		return requestedScope == BotDelegationScopeReadOnly
+
+	case BotDelegationScopeCustom:
+		return requestedScope == BotDelegationScopeCustom ||
+			requestedScope == BotDelegationScopeReadOnly
+
+	default:
+		return false
+	}
+}
+
+func (g BotDelegationGrant) Matches(
+	sourceHostID string,
+	sourceBotID string,
+	targetHostID string,
+	targetBotID string,
+	requestedScope BotDelegationScope,
+	now time.Time,
+	localDeviceID string,
+) bool {
+	if !g.IsActiveAt(now) || !g.AllowsScope(requestedScope) {
+		return false
+	}
+
+	if !matchesSourceHost(g.SourceHostID, sourceHostID, localDeviceID) {
+		return false
+	}
+
+	if g.SourceBotID != "*" && g.SourceBotID != sourceBotID {
+		return false
+	}
+
+	if g.TargetHostID != targetHostID {
+		return false
+	}
+
+	return g.TargetBotID == "*" || g.TargetBotID == targetBotID
+}
+
+func matchesSourceHost(
+	grantSourceHostID string,
+	requestSourceHostID string,
+	localDeviceID string,
+) bool {
+	if grantSourceHostID == requestSourceHostID {
+		return true
+	}
+
+	if localDeviceID == "" {
+		return false
+	}
+
+	if strings.EqualFold(grantSourceHostID, "local") &&
+		requestSourceHostID == localDeviceID {
+		return true
+	}
+
+	if grantSourceHostID == localDeviceID &&
+		strings.EqualFold(requestSourceHostID, "local") {
+		return true
+	}
+
+	return false
+}
+
+// Persisted state for a single cross-host delegated Bot task.
+type BotDelegationTask struct {
+	TaskID              string                  `json:"taskId"`
+	SourceHostID        string                  `json:"sourceHostId"`
+	SourceBotID         string                  `json:"sourceBotId"`
+	SourceBotName       string                  `json:"sourceBotName"`
+	SourceChatID        string                  `json:"sourceChatId"`
+	TargetHostID        string                  `json:"targetHostId"`
+	TargetHostName      string                  `json:"targetHostName"`
+	TargetBotID         string                  `json:"targetBotId"`
+	TargetBotName       string                  `json:"targetBotName"`
+	TargetChatID        string                  `json:"targetChatId"`
+	Title               string                  `json:"title"`
+	Prompt              string                  `json:"prompt"`
+	Scope               BotDelegationScope      `json:"scope"`
+	ScopeDescription    string                  `json:"scopeDescription"`
+	Status              BotDelegationTaskStatus `json:"status"`
+	CreatedAt           time.Time               `json:"createdAt"`
+	StartedAt           *time.Time              `json:"startedAt"`
+	CompletedAt         *time.Time              `json:"completedAt"`
+	RedactedReport      string                  `json:"redactedReport"`
+	Error               string                  `json:"error"`
+	AutoReturnDelivered bool                    `json:"autoReturnDelivered"`
+	AutoReturnPending   bool                    `json:"autoReturnPending"`
+	GrantID             string                  `json:"grantId"`
+}
+
+func NewBotDelegationTask() BotDelegationTask {
+	return BotDelegationTask{
+		TaskID:       newID(),
+		SourceHostID: "local",
+		Scope:        BotDelegationScopeReadOnly,
+		Status:       BotDelegationTaskStatusPendingAuthorization,
+		CreatedAt:    time.Now().UTC(),
+	}
+}
+
+// Immutable audit trail record persisted on the local host.
+type BotDelegationAuditEntry struct {
+	ID           string                   `json:"id"`
+	Timestamp    time.Time                `json:"timestamp"`
+	Direction    BotDelegationDirection   `json:"direction"`
+	TaskID       string                   `json:"taskId"`
+	SourceHostID string                   `json:"sourceHostId"`
+	SourceBotID  string                   `json:"sourceBotId"`
+	TargetHostID string                   `json:"targetHostId"`
+	TargetBotID  string                   `json:"targetBotId"`
+	Scope        BotDelegationScope       `json:"scope"`
+	Action       BotDelegationAuditAction `json:"action"`
+	Detail       string                   `json:"detail"`
+}
+
+// One entry returned by bidirectional remote Bot discovery.
+type RemoteBotDiscoveryItem struct {
+	HostID   string                   `json:"hostId"`
+	HostName string                   `json:"hostName"`
+	IsCloud  bool                     `json:"isCloud"`
+	BotID    string                   `json:"botId"`
+	BotName  string                   `json:"botName"`
+	AgentID  string                   `json:"agentId"`
+	Status   RemoteBotDiscoveryStatus `json:"status"`
+	Reason   string                   `json:"reason"`
+}
+
+// Persisted document stored in bot-delegations.json.
+type BotDelegationsDocument struct {
+	Version int                       `json:"version"`
+	Grants  []BotDelegationGrant      `json:"grants"`
+	Tasks   []BotDelegationTask       `json:"tasks"`
+	Audit   []BotDelegationAuditEntry `json:"audit"`
+}
+
+func NewBotDelegationsDocument() BotDelegationsDocument {
+	return BotDelegationsDocument{
+		Version: 1,
+		Grants:  []BotDelegationGrant{},
+		Tasks:   []BotDelegationTask{},
+		Audit:   []BotDelegationAuditEntry{},
+	}
+}
+
+// newID should use the project's existing ID generation implementation.
+func newID() string {
+	return uuid.NewString()
+}
+
+type BotGroupCollabMode string
+
+var BotGroupCollabOrchestratorLed BotGroupCollabMode = "OrchestratorLed"
+var BotGroupCollabParallelByNeed BotGroupCollabMode = "ParallelByNeed"
+var BotGroupCollabIndependentReview BotGroupCollabMode = "IndependentReview"
+
+// Verification status separating evidence-backed completions from bare replies and unconfirmable turns
+type BotGroupTurnVerificationState string
+
+var BotGroupTurnVerificationNone BotGroupTurnVerificationState = "None"
+var BotGroupTurnVerificationVerified BotGroupTurnVerificationState = "Verified"
+var BotGroupTurnVerificationNeedsVerification BotGroupTurnVerificationState = "NeedsVerification"
+var BotGroupTurnVerificationUnconfirmed BotGroupTurnVerificationState = "Unconfirmed"
+
+// Per-turn token and cost accounting, distinguishing isolated incremental usage from shared sessions
+type BotTurnTokenUsage struct {
+	ModelId string
+	// Non-cached input tokens attributed to this turn.
+	InputTokens         int64
+	CacheReadTokens     int64
+	CacheCreationTokens int64
+	OutputTokens        int64
+	EstimatedCostUsd    int64
+	// True when tokens are isolated to this turn. False when collected from a shared long session that cannot
+	// isolate per-task delta, so aggregators never falsely double-count it.
+	IsIncremental   bool // true;
+	AttributionNote string
+}
+
+// Audit entry for a single turn settled by <c>ReconcileGroupAsync</c>
+type BotGroupReconcileItem struct {
+	MessageId         string
+	OperationId       string
+	BotId             string
+	BotName           string
+	PreviousStatus    BotGroupTurnStatus
+	NewStatus         BotGroupTurnStatus
+	VerificationState BotGroupTurnVerificationState
+	Reason            string
+}
+
+// Result returned by <c>ReconcileGroupAsync</c> summarizing live vs settled turns
+type BotGroupReconcileResult struct {
+	GroupId            string
+	ActiveCount        int
+	SettledCount       int
+	SettledTurns       []BotGroupReconcileItem
+	ActiveOperationIds []string
 }
