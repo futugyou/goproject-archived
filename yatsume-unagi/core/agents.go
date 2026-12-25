@@ -146,13 +146,14 @@ type AgentCliMcpCapability struct {
 	ApproveArgs []string
 }
 
-const AgentCliMcpModesClaudeConfig string = "claudeConfig"
-const AgentCliMcpModesCodexConfig string = "codexConfig"
-const AgentCliMcpModesCursorPlugin string = "cursorPlugin"
-const AgentCliMcpModesUnsupported string = "unsupported"
+const AgentCliMcpClaudeConfig string = "claudeConfig"
+const AgentCliMcpCodexConfig string = "codexConfig"
+const AgentCliMcpCursorPlugin string = "cursorPlugin"
+const AgentCliMcpCopilotConfig string = "copilotConfig"
+const AgentCliMcpUnsupported string = "unsupported"
 
 func IsAgentCliMcpModesSupported(mode string) bool {
-	return mode == AgentCliMcpModesClaudeConfig || mode == AgentCliMcpModesCodexConfig || mode == AgentCliMcpModesCursorPlugin
+	return mode == AgentCliMcpClaudeConfig || mode == AgentCliMcpCodexConfig || mode == AgentCliMcpCursorPlugin || mode == AgentCliMcpCopilotConfig
 }
 
 type AgentDefinition struct {
@@ -198,6 +199,7 @@ type AgentDetect struct {
 type AgentInstallHint struct {
 	Kind    string
 	Command string
+	Node    string
 }
 
 type AgentCapabilities struct {
@@ -213,6 +215,12 @@ type AgentCapabilities struct {
 	ExtraArgs      bool // true;
 	Env            *EnvCapability
 	Features       []AgentFeature
+}
+
+type AgentKeySetup struct {
+	Preset   string
+	Env      string
+	OwnFiles []string
 }
 
 type AgentOption struct {
@@ -1032,6 +1040,8 @@ type ProviderImportPayload struct {
 	Version              int // 1;
 	Source               string
 	HomepageUrl          string
+	Target               ProviderImportTarget //ProviderImportLocal;
+	CloudMachineId       string
 	IsAutoProtocolFanOut bool
 	Items                []ProviderImportItem
 }
@@ -2474,6 +2484,50 @@ func ProviderImportLinkBuildShareUri(record *ModelProviderRecord, compress bool)
 	), nil
 }
 
+type ProviderImportTarget int
+
+var ProviderImportLocal ProviderImportTarget = 1
+var ProviderImportCloud ProviderImportTarget = 2
+var ProviderImportBoth ProviderImportTarget = ProviderImportLocal | ProviderImportCloud
+
+func FormatProviderImportTarget(target ProviderImportTarget) string {
+	switch target {
+	case ProviderImportCloud:
+		return "cloud"
+	case ProviderImportBoth:
+		return "both"
+	default:
+		return "local"
+	}
+}
+
+func TryParseProviderImportTarget(raw string) (target ProviderImportTarget, err error) {
+	target = ProviderImportLocal
+	if raw == "" {
+		return
+	}
+
+	var combined ProviderImportTarget = 0
+	for _, part := range strings.Split(raw, ",") {
+		switch strings.ToLower(strings.TrimSpace(part)) {
+		case "local", "desktop", "client":
+			combined |= ProviderImportLocal
+		case "cloud", "octopus-cloud", "octopus_cloud":
+			combined |= ProviderImportCloud
+		case "both", "all":
+			combined |= ProviderImportBoth
+		default:
+			err = fmt.Errorf("Unsupported import target '%s'. Expected local, cloud, or both.", part)
+			return
+		}
+	}
+
+	if combined != 0 {
+		target = combined
+	}
+	return
+}
+
 func ProviderImportLinkBuildQueryUri(
 	baseUrl string,
 	apiKey *string,
@@ -2481,9 +2535,16 @@ func ProviderImportLinkBuildQueryUri(
 	protocol *string,
 	source *string,
 	models []string,
+	target ProviderImportTarget,
+	cloudMachineId *string,
 ) string {
 	parts := []string{fmt.Sprintf("v=%d", ProviderImportLinkCurrentVersion)}
-
+	if target != ProviderImportLocal {
+		parts = append(parts, "target="+FormatProviderImportTarget(target))
+	}
+	if cloudMachineId != nil && strings.TrimSpace(*cloudMachineId) != "" {
+		parts = append(parts, "cloudMachineId="+escapeUriComponent(strings.TrimSpace(*cloudMachineId)))
+	}
 	if name != nil && strings.TrimSpace(*name) != "" {
 		parts = append(parts, "name="+escapeUriComponent(strings.TrimSpace(*name)))
 	}
