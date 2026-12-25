@@ -2957,17 +2957,19 @@ type ILifecycleEventStore interface {
 
 func CollabAgentAliasesAll() map[string][]string {
 	return map[string][]string{
-		"claude":   {"claude", "cc", "claude-code", "claudecode", "克劳德"},
-		"codex":    {"codex", "codex-cli", "openai"},
-		"agy":      {"agy", "antigravity", "antigravity-cli", "反重力", "反重力cli"},
-		"gemini":   {"gemini", "gemini-cli"},
-		"cursor":   {"cursor", "cursor-agent"},
-		"opencode": {"opencode"},
-		"copilot":  {"copilot", "github-copilot"},
-		"qwen":     {"qwen", "qwen-code", "通义"},
-		"kimi":     {"kimi", "kimi-code"},
-		"minimax":  {"minimax", "mcode", "minimax-code"},
-		"doubao":   {"doubao", "doubao-cli", "豆包", "豆包cli"},
+		"claude":           {"claude", "cc", "claude-code", "claudecode", "克劳德"},
+		"codex":            {"codex", "codex-cli", "openai"},
+		"agy":              {"agy", "antigravity", "antigravity-cli", "反重力", "反重力cli"},
+		"gemini":           {"gemini", "gemini-cli"},
+		"cursor":           {"cursor", "cursor-agent"},
+		"opencode":         {"opencode"},
+		"copilot":          {"copilot", "github-copilot"},
+		"qwen":             {"qwen", "qwen-code", "通义"},
+		"kimi":             {"kimi", "kimi-code"},
+		"minimax":          {"minimax", "mcode", "minimax-code"},
+		"doubao":           {"doubao", "doubao-cli", "豆包", "豆包cli"},
+		"deepseek-harness": {"deepseek-harness", "dsh", "deepseek", "深度求索"},
+		"rpi":              {"rpi", "pi-rust", "rust-pi"},
 	}
 }
 
