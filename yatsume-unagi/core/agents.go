@@ -1159,6 +1159,28 @@ func parseProviderImportJson(jsonBytes []byte, queryOverrides map[string]string)
 	}
 	topHomepage := validateOptionalHomepage(topHomepageRaw)
 
+	rawTarget := ""
+	if queryOverrides != nil {
+		rawTarget = getFirst(queryOverrides, "target", "destination", "scope")
+	}
+	if rawTarget == "" {
+		rawTarget = getString(rootObj, "target", "destination", "scope")
+	}
+
+	topTarget, err := TryParseProviderImportTarget(rawTarget)
+	if err != nil {
+		return nil, err
+	}
+
+	rawmachineId := ""
+	if queryOverrides != nil {
+		rawmachineId = getFirst(queryOverrides, "cloudMachineId", "machineId", "cloudId")
+	}
+	if rawmachineId == "" {
+		rawmachineId = getString(rootObj, "cloudMachineId", "machineId", "cloudId")
+	}
+	topCloudMachineId := sanitizeSingleLine(rawmachineId, 128)
+
 	var queryApiKey, queryBaseUrl, queryName string
 	if queryOverrides != nil {
 		queryApiKey = sanitizeApiKey(getFirst(queryOverrides, "apiKey", "key", "token"))
@@ -1357,6 +1379,8 @@ func parseProviderImportJson(jsonBytes []byte, queryOverrides map[string]string)
 		HomepageUrl:          topHomepage,
 		IsAutoProtocolFanOut: anyAutoFanOut && len(itemObjects) == 1,
 		Items:                items,
+		Target:               topTarget,
+		CloudMachineId:       topCloudMachineId,
 	}, nil
 }
 
@@ -2206,6 +2230,12 @@ func tryParseFlatQuery(query map[string]string, version int) (*ProviderImportPay
 	externalId := sanitizeSingleLine(getFirst(query, "externalId", "id"), ProviderImportLinkMaxExternalIdLength)
 	source := sanitizeSingleLine(getFirst(query, "source", "from"), 64)
 	homepage := validateOptionalHomepage(getFirst(query, "docsUrl", "homepage"))
+	rawTarget := getFirst(query, "target", "destination", "scope")
+	cloudMachineId := sanitizeSingleLine(getFirst(query, "cloudMachineId", "machineId", "cloudId"), 128)
+	target, err := TryParseProviderImportTarget(rawTarget)
+	if err != nil {
+		return nil, err
+	}
 
 	protocols, isAutoFanOut, err := resolveProtocols(rawProtocol)
 	if err != nil {
@@ -2325,6 +2355,8 @@ func tryParseFlatQuery(query map[string]string, version int) (*ProviderImportPay
 		HomepageUrl:          homepage,
 		IsAutoProtocolFanOut: isAutoFanOut,
 		Items:                items,
+		Target:               target,
+		CloudMachineId:       cloudMachineId,
 	}, nil
 }
 
@@ -2508,7 +2540,7 @@ func TryParseProviderImportTarget(raw string) (target ProviderImportTarget, err 
 	}
 
 	var combined ProviderImportTarget = 0
-	for _, part := range strings.Split(raw, ",") {
+	for part := range strings.SplitSeq(raw, ",") {
 		switch strings.ToLower(strings.TrimSpace(part)) {
 		case "local", "desktop", "client":
 			combined |= ProviderImportLocal
