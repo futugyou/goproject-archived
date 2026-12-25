@@ -53,10 +53,19 @@ const (
 )
 
 const (
-	BotScheduleRunStatusSent   = "sent"
-	BotScheduleRunStatusMissed = "missed"
-	BotScheduleRunStatusFailed = "failed"
+	BotScheduleRunStatusSent      = "sent"
+	BotScheduleRunStatusMissed    = "missed"
+	BotScheduleRunStatusFailed    = "failed"
+	BotScheduleRunStatusCoalesced = "coalesced"
 )
+
+type BotWorkItemActivitySnapshot struct {
+	HasActiveExecution bool
+	ActiveExecutors    []string
+	LastActivityAt     *time.Time
+	HasBlocker         bool
+	BlockerSummary     string
+}
 
 type BotDefinition struct {
 	Id                          string                `json:"id"`
@@ -335,6 +344,8 @@ type BotSchedule struct {
 	LastRunError           string                 `json:"lastRunError"`
 	RunCount               int                    `json:"runCount"`
 	RecentRuns             []BotScheduleRunRecord `json:"recentRuns"`
+	CoalesceWhenActive     bool                   // true;
+	StaleAfterMinutes      int                    //30
 }
 
 func (s BotSchedule) IsRecurring() bool {
@@ -663,21 +674,30 @@ type BotGroupFileChange struct {
 }
 
 type BotGroupTurn struct {
-	OperationId   string
-	BotId         string
-	Source        *BotGroupMemberReference
-	BotName       string
-	BotColor      string
-	BotIcon       string
-	AgentId       string
-	ChatId        string
-	Status        BotGroupTurnStatus // BotGroupTurnQueued;
-	Reply         string
-	Error         string
-	HandedOff     []string
-	ImpactedFiles []BotGroupFileChange
-	CreatedAt     time.Time
-	CompletedAt   *time.Time
+	OperationId               string
+	BotId                     string
+	Source                    *BotGroupMemberReference
+	BotName                   string
+	BotColor                  string
+	BotIcon                   string
+	AgentId                   string
+	ChatId                    string
+	Status                    BotGroupTurnStatus // BotGroupTurnQueued;
+	Reply                     string
+	Error                     string
+	HandedOff                 []string
+	ImpactedFiles             []BotGroupFileChange
+	CreatedAt                 time.Time
+	CompletedAt               *time.Time
+	WorkItemId                string
+	VerificationState         BotGroupTurnVerificationState //BotGroupTurnVerificationNone;
+	VerificationNote          string
+	RetryOfOperationId        string
+	Usage                     *BotTurnTokenUsage
+	DuplicateDispatchDetected bool
+	DuplicateDispatchNote     string
+	StartedAt                 *time.Time
+	LastActivityAt            *time.Time
 }
 
 type BotGroupMessage struct {
@@ -702,6 +722,7 @@ type BotGroupMessage struct {
 	PausedSourceOperationId  string
 	Turns                    []BotGroupTurn
 	CreatedAt                time.Time
+	WorkItemId               string
 }
 
 func (b *BotGroupMessage) EffectiveRootSequence() int64 {

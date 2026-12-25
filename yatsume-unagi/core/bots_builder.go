@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -361,7 +362,10 @@ func WithNamingReply(baseContextJson string, speaker BotGroupTurn, fullReply str
 	return FitBotGroupContextEntriesJson(entries, 1)
 }
 
-func BuildTurnPromptEnvelope(groupName, selfBotName string, memberNames []string, incrementalContextJson string, message BotGroupMessage, originalOwnerMessage *BotGroupMessage) string {
+func BuildTurnPromptEnvelope(groupName, selfBotName string, memberNames []string, incrementalContextJson string, message BotGroupMessage, originalOwnerMessage *BotGroupMessage,
+	activeAssignmentsBlock string,
+	collabMode BotGroupCollabMode, // BotGroupCollabOrchestratorLed
+) string {
 	sb := strings.Builder{}
 	sb.Grow(len(incrementalContextJson) + 512)
 
@@ -369,6 +373,8 @@ func BuildTurnPromptEnvelope(groupName, selfBotName string, memberNames []string
 	sb.WriteString(groupName)
 	sb.WriteString(" | You are @")
 	sb.WriteString(selfBotName)
+	sb.WriteString(" | Mode: ")
+	sb.WriteString(string(collabMode))
 	sb.WriteString(" | Members: ")
 	for i := range memberNames {
 		if i > 0 {
@@ -377,8 +383,14 @@ func BuildTurnPromptEnvelope(groupName, selfBotName string, memberNames []string
 		sb.WriteString("@")
 		sb.WriteString(memberNames[i])
 	}
+
 	sb.WriteString("]\n")
-	sb.WriteString("Rules: Answer concisely as your role in this group. To hand off a follow-up to another member, address them with @MemberName outside code blocks. Do not address yourself or @everyone.\n")
+	sb.WriteString("Rules: Answer concisely as your role in this group. To hand off a follow-up to another member, address them with @MemberName outside code blocks. Check <active_assignments> before dispatching so you do not duplicate active work. Do not address yourself or @everyone.\n")
+	if activeAssignmentsBlock != "" {
+		sb.WriteString("\n")
+		sb.WriteString(activeAssignmentsBlock)
+		sb.WriteString("\n")
+	}
 
 	if incrementalContextJson != "" && incrementalContextJson != "[]" {
 		sb.WriteString("\n<quoted_room_history>\n")
@@ -893,4 +905,53 @@ func PrependReplyMention(botId, draft string, members []BotGroupNamedMember) str
 		return draft
 	}
 	return prefix + draft
+}
+
+type AssignmentEntry struct {
+	BotId             string
+	BotName           string
+	Status            BotGroupTurnStatus
+	VerificationState BotGroupTurnVerificationState
+	WorkItemId        string
+	LastActivityAt    *time.Time
+	Summary           string
+}
+
+// Formats a compact `<active_assignments>` block summarizing in-progress turns
+// and recent deliveries so the orchestrator avoids redundant re-dispatch
+func BuildActiveAssignmentsBlock(assignments []AssignmentEntry) string {
+	if len(assignments) == 0 {
+		return ""
+	}
+
+	sb := &strings.Builder{}
+	sb.Grow(len(assignments)*96 + 64)
+	sb.WriteString("<active_assignments>")
+	for _, entry := range assignments {
+		sb.WriteString("- @")
+		sb.WriteString(entry.BotName)
+		sb.WriteString(": ")
+		sb.WriteString(string(entry.Status))
+		if entry.VerificationState != BotGroupTurnVerificationNone {
+			sb.WriteString(" (")
+			sb.WriteString(string(entry.VerificationState))
+			sb.WriteString(")")
+		}
+		if entry.WorkItemId != "" {
+			sb.WriteString(" [work_item=")
+			sb.WriteString(entry.WorkItemId)
+			sb.WriteByte(']')
+		}
+		if entry.LastActivityAt != nil {
+			sb.WriteString(" last=")
+			sb.WriteString(entry.LastActivityAt.Format("20060102"))
+		}
+		if entry.Summary != "" {
+			sb.WriteString(" — ")
+			sb.WriteString(entry.Summary)
+		}
+		sb.WriteString("\r\n")
+	}
+	sb.WriteString("</active_assignments>")
+	return sb.String()
 }
