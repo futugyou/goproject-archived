@@ -1,9 +1,12 @@
 package core
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -1258,7 +1261,7 @@ type BotRoleUsageEntry struct {
 	TurnCount       int
 	RetryCount      int
 	FailedCount     int
-	ExecutionTime   time.Time
+	ExecutionTime   time.Duration
 	AttributedUsage BotTokenUsageBucket
 }
 
@@ -1266,6 +1269,16 @@ type BotModelUsageEntry struct {
 	ModelId         string
 	TurnCount       int
 	AttributedUsage BotTokenUsageBucket
+}
+
+func NewBotModelUsageEntry(modelId string,
+	turnCount int,
+	attributedUsage BotTokenUsageBucket) *BotModelUsageEntry {
+	return &BotModelUsageEntry{
+		ModelId:         modelId,
+		TurnCount:       turnCount,
+		AttributedUsage: attributedUsage,
+	}
 }
 
 type BotUnattributedSessionEntry struct {
@@ -1382,4 +1395,480 @@ func BotWorkItemMetricsFormatDuration(span time.Duration) string {
 	}
 
 	return fmt.Sprintf("%ds", int(math.Round(span.Seconds())))
+}
+
+type BotRoleAccumulator struct {
+	BotId         string
+	BotName       string
+	AgentId       string
+	TurnCount     int
+	RetryCount    int
+	FailedCount   int
+	ExecutionTime time.Duration
+	Usage         BotTokenUsageBucket
+}
+
+func (b *BotRoleAccumulator) AttributedUsageTotal() int64 {
+	return b.Usage.TotalTokens()
+}
+
+func NewBotRoleAccumulator(botId, botName, agentId string) *BotRoleAccumulator {
+	return &BotRoleAccumulator{
+		BotId:   botId,
+		BotName: botName,
+		AgentId: agentId,
+	}
+}
+
+type ModelAccumulator struct {
+	ModelId   string
+	TurnCount int
+	Usage     BotTokenUsageBucket
+}
+
+func NewModelAccumulator(modelId string) *ModelAccumulator {
+	return &ModelAccumulator{
+		ModelId: modelId,
+	}
+}
+
+type BotWorkItemMetricsTimeDto struct {
+	Start time.Time
+	End   time.Time
+}
+
+func BotWorkItemMetricsMergeAndSum(intervals []BotWorkItemMetricsTimeDto) time.Duration {
+	if len(intervals) == 0 {
+		return 0
+	}
+
+	slices.SortFunc(intervals, func(a, b BotWorkItemMetricsTimeDto) int {
+		return a.Start.Compare(b.Start)
+	})
+
+	currentStart := intervals[0].Start
+	currentEnd := intervals[0].End
+	var total time.Duration
+
+	for i := 1; i < len(intervals); i++ {
+		next := intervals[i]
+		if next.End.Before(next.Start) {
+			continue
+		}
+		if next.Start.Before(currentEnd) {
+			if next.End.After(currentEnd) {
+				currentEnd = next.End
+			}
+		} else {
+			if currentEnd.After(currentStart) {
+				total += currentEnd.Sub(currentStart)
+			}
+			currentStart = next.Start
+			currentEnd = next.End
+		}
+	}
+
+	if currentEnd.After(currentStart) {
+		total += currentEnd.Sub(currentStart)
+	}
+	return total
+}
+
+func BotWorkItemMetricsAggregate(
+	item BotWorkItem,
+	linkedTurns []BotGroupTurn,
+	linkedSchedules []BotSchedule,
+	subRuns []BotWorkItemSubRunEntry,
+	now *time.Time) BotWorkItemMetrics {
+	clockNow := time.Now()
+	if now != nil {
+		clockNow = *now
+	}
+
+	executionIntervals := []BotWorkItemMetricsTimeDto{}
+	activeOrQueuedIntervals := []BotWorkItemMetricsTimeDto{}
+	var queuedTime time.Duration
+	var retryTime time.Duration
+
+	totalTurns := 0
+	completedTurns := 0
+	verifiedTurns := 0
+	needsVerificationTurns := 0
+	unconfirmedTurns := 0
+	failedTurns := 0
+	retryCount := 0
+	duplicateCount := 0
+
+	attributedTotal := BotTokenUsageBucket{}
+	unattributed := []BotUnattributedSessionEntry{}
+	byBot := map[string]BotRoleAccumulator{}
+	byModel := map[string]ModelAccumulator{}
+
+	earliest := item.CreatedAt
+	latest := item.CompletedAt
+	if latest.IsZero() {
+		latest = item.UpdatedAt
+	}
+
+	if latest.Before(earliest) {
+		latest = earliest
+	}
+
+	considerBounds := func(start, end time.Time) {
+		if start.Before(earliest) {
+			earliest = start
+		}
+		if end.After(latest) {
+			latest = end
+		}
+	}
+
+	recordUsage := func(
+		operationId,
+		botId,
+		botName string,
+		usage *BotTurnTokenUsage,
+		botAcc *BotRoleAccumulator) {
+		if usage == nil {
+			return
+		}
+
+		if !usage.IsIncremental {
+			note := "Shared session token usage cannot be isolated to this work item; excluded from totals to prevent double-counting."
+			if usage.AttributionNote == "" {
+				note = usage.AttributionNote
+			}
+
+			e := BotTokenUsageBucket{}
+			unattributed = append(unattributed, BotUnattributedSessionEntry{
+				OperationId:   operationId,
+				BotId:         botId,
+				BotName:       botName,
+				ModelId:       usage.ModelId,
+				Note:          note,
+				SessionTokens: e.Add(*usage),
+			})
+			return
+		}
+
+		attributedTotal = attributedTotal.Add(*usage)
+		botAcc.Usage = botAcc.Usage.Add(*usage)
+
+		modelKey := "unknown"
+		if usage.ModelId != "" {
+			modelKey = strings.TrimSpace(usage.ModelId)
+		}
+
+		modelAcc, ok := byModel[modelKey]
+		if ok {
+			modelAcc = *NewModelAccumulator(modelKey)
+		}
+		modelAcc.TurnCount++
+		modelAcc.Usage = modelAcc.Usage.Add(*usage)
+		byModel[modelKey] = modelAcc
+	}
+
+	for i := range linkedTurns {
+		turn := linkedTurns[i]
+		totalTurns++
+
+		isRetry := turn.RetryOfOperationId != ""
+		if isRetry {
+			retryCount++
+		}
+		if turn.DuplicateDispatchDetected {
+			duplicateCount++
+		}
+
+		if turn.Status == BotGroupTurnCompleted {
+			completedTurns++
+		}
+		if turn.Status == BotGroupTurnFailed {
+			failedTurns++
+		}
+
+		switch turn.VerificationState {
+		case BotGroupTurnVerificationVerified:
+			verifiedTurns++
+		case BotGroupTurnVerificationNeedsVerification:
+			needsVerificationTurns++
+		case BotGroupTurnVerificationUnconfirmed:
+			unconfirmedTurns++
+		}
+
+		created := turn.CreatedAt
+		started := turn.StartedAt
+		ended := turn.CompletedAt
+		if ended == nil {
+			if turn.Status == BotGroupTurnRunning || turn.Status == BotGroupTurnQueued {
+				ended = new(clockNow)
+			} else {
+				ended = turn.LastActivityAt
+			}
+		}
+		if ended == nil {
+			ended = started
+		}
+		if ended == nil {
+			ended = new(created)
+		}
+
+		if ended.Before(created) {
+			ended = new(created)
+		}
+		considerBounds(created, *ended)
+
+		if started != nil && started.After(created) {
+			qEnd := started
+			if started.After(*ended) {
+				qEnd = ended
+			}
+			queuedTime += qEnd.Sub(created)
+			activeOrQueuedIntervals = append(activeOrQueuedIntervals, BotWorkItemMetricsTimeDto{
+				Start: created,
+				End:   *qEnd,
+			})
+		}
+
+		execStart := started
+		if execStart == nil {
+			execStart = new(created)
+		}
+		if execStart.After(*ended) {
+			execStart = ended
+		}
+		var execDuration = ended.Sub(*execStart)
+		if turn.Status != BotGroupTurnQueued && execDuration > 0 {
+			executionIntervals = append(executionIntervals, BotWorkItemMetricsTimeDto{
+				Start: *execStart,
+				End:   *ended,
+			})
+			activeOrQueuedIntervals = append(activeOrQueuedIntervals, BotWorkItemMetricsTimeDto{
+				Start: *execStart,
+				End:   *ended,
+			})
+			if isRetry {
+				retryTime += execDuration
+			}
+		}
+
+		botKey := turn.BotId
+		if turn.BotId == "" {
+			botKey = turn.BotName
+		}
+		botAcc, ok := byBot[botKey]
+		if !ok {
+			botAcc = *NewBotRoleAccumulator(turn.BotId, turn.BotName, turn.AgentId)
+		}
+		botAcc.TurnCount++
+		if isRetry {
+			botAcc.RetryCount++
+		}
+		if turn.Status == BotGroupTurnFailed {
+			botAcc.FailedCount++
+		}
+		if turn.Status != BotGroupTurnQueued && execDuration > 0 {
+			botAcc.ExecutionTime += execDuration
+		}
+		recordUsage(turn.OperationId, turn.BotId, turn.BotName, turn.Usage, &botAcc)
+		byBot[botKey] = botAcc
+	}
+
+	for i := range subRuns {
+		sub := subRuns[i]
+		totalTurns++
+		if sub.IsRetry {
+			retryCount++
+		}
+		if sub.IsFailed {
+			failedTurns++
+		} else if sub.CompletedAt != nil {
+			completedTurns++
+		}
+
+		created := sub.CreatedAt
+		ended := sub.CompletedAt
+		if ended == nil {
+			ended = new(clockNow)
+		}
+		if ended.Before(created) {
+			ended = new(created)
+		}
+		considerBounds(created, *ended)
+
+		if sub.StartedAt != nil && sub.StartedAt.After(created) {
+			qEnd := sub.StartedAt
+			if sub.StartedAt.After(*ended) {
+				qEnd = ended
+			}
+			queuedTime += qEnd.Sub(created)
+			activeOrQueuedIntervals = append(activeOrQueuedIntervals, BotWorkItemMetricsTimeDto{
+				Start: created,
+				End:   *qEnd,
+			})
+		}
+
+		execStart := sub.StartedAt
+		if execStart == nil {
+			execStart = new(created)
+		}
+		if execStart.After(*ended) {
+			execStart = ended
+		}
+		var execDuration = ended.Sub(*execStart)
+		if execDuration > 0 {
+			executionIntervals = append(executionIntervals, BotWorkItemMetricsTimeDto{
+				Start: *execStart,
+				End:   *ended,
+			})
+			activeOrQueuedIntervals = append(activeOrQueuedIntervals, BotWorkItemMetricsTimeDto{
+				Start: *execStart,
+				End:   *ended,
+			})
+			if sub.IsRetry {
+				retryTime += execDuration
+			}
+		}
+
+		botKey := sub.BotId
+		if botKey == "" {
+			botKey = sub.BotName
+		}
+		botAcc, ok := byBot[botKey]
+		if !ok {
+			botAcc = *NewBotRoleAccumulator(sub.BotId, sub.BotName, sub.AgentId)
+		}
+		botAcc.TurnCount++
+		if sub.IsRetry {
+			botAcc.RetryCount++
+		}
+		if sub.IsFailed {
+			botAcc.FailedCount++
+		}
+		if execDuration > 0 {
+			botAcc.ExecutionTime += execDuration
+		}
+		recordUsage(sub.Id, sub.BotId, sub.BotName, sub.Usage, &botAcc)
+		byBot[botKey] = botAcc
+	}
+
+	var sentCount = 0
+	var coalescedCount = 0
+	var schedFailedCount = 0
+	var missedCount = 0
+	for i := range linkedSchedules {
+		var runs = linkedSchedules[i].RecentRuns
+		for r := range runs {
+			var run = runs[r]
+			runEnd := run.ExecutedAt
+			if run.DurationMs > 0 {
+				runEnd = runEnd.Add(time.Duration(run.DurationMs) * time.Millisecond)
+			}
+
+			considerBounds(run.ExecutedAt, runEnd)
+
+			switch run.Status {
+			case BotScheduleRunStatusSent:
+				sentCount++
+			case BotScheduleRunStatusCoalesced:
+				coalescedCount++
+			case BotScheduleRunStatusFailed:
+				schedFailedCount++
+			case BotScheduleRunStatusMissed:
+				missedCount++
+			}
+		}
+	}
+
+	var wallEnd = item.CompletedAt
+	if wallEnd.IsZero() {
+		if item.IsClosed() {
+			wallEnd = latest
+		} else {
+			if clockNow.After(latest) {
+				wallEnd = clockNow
+			} else {
+				wallEnd = latest
+			}
+		}
+	}
+	if wallEnd.Before(earliest) {
+		wallEnd = earliest
+	}
+	var wallElapsed = wallEnd.Sub(earliest)
+	var effectiveExec = BotWorkItemMetricsMergeAndSum(executionIntervals)
+	var coveredByWorkOrQueue = BotWorkItemMetricsMergeAndSum(activeOrQueuedIntervals)
+	var waitingTime time.Duration
+	if wallElapsed > coveredByWorkOrQueue {
+		waitingTime = wallElapsed - coveredByWorkOrQueue
+	}
+
+	botEntries := []BotRoleUsageEntry{}
+	byBots := slices.Collect(maps.Values(byBot))
+
+	slices.SortFunc(byBots, func(a, b BotRoleAccumulator) int {
+		i := cmp.Compare(b.AttributedUsageTotal(), a.AttributedUsageTotal())
+		if i != 0 {
+			return i
+		}
+		i = cmp.Compare(b.ExecutionTime, a.ExecutionTime)
+		if i != 0 {
+			return i
+		}
+		return strings.Compare(a.BotName, b.BotName)
+	})
+
+	for _, b := range byBots {
+		botEntries = append(botEntries, BotRoleUsageEntry{
+			BotId:           b.BotId,
+			BotName:         b.BotName,
+			AgentId:         b.AgentId,
+			TurnCount:       b.TurnCount,
+			RetryCount:      b.RetryCount,
+			FailedCount:     b.FailedCount,
+			ExecutionTime:   b.ExecutionTime,
+			AttributedUsage: b.Usage,
+		})
+	}
+
+	byModels := slices.Collect(maps.Values(byModel))
+	slices.SortFunc(byModels, func(a, b ModelAccumulator) int {
+		i := cmp.Compare(b.Usage.TotalTokens(), a.Usage.TotalTokens())
+		if i != 0 {
+			return i
+		}
+		return strings.Compare(a.ModelId, b.ModelId)
+	})
+
+	modelEntries := []BotModelUsageEntry{}
+	for _, m := range byModels {
+		modelEntries = append(modelEntries, *NewBotModelUsageEntry(m.ModelId, m.TurnCount, m.Usage))
+	}
+
+	return BotWorkItemMetrics{
+		WorkItemId:             item.Id,
+		WorkItemNumber:         item.Number,
+		Title:                  item.Title,
+		WallElapsed:            wallElapsed,
+		EffectiveExecutionTime: effectiveExec,
+		QueuedTime:             queuedTime,
+		WaitingTime:            waitingTime,
+		RetryTime:              retryTime,
+		TotalTurns:             totalTurns,
+		CompletedTurns:         completedTurns,
+		VerifiedTurns:          verifiedTurns,
+		NeedsVerificationTurns: needsVerificationTurns,
+		UnconfirmedTurns:       unconfirmedTurns,
+		FailedTurns:            failedTurns,
+		RetryCount:             retryCount,
+		DuplicateDispatchCount: duplicateCount,
+		ScheduledSentCount:     sentCount,
+		CoalescedWakeupCount:   coalescedCount,
+		ScheduledFailedCount:   schedFailedCount,
+		ScheduledMissedCount:   missedCount,
+		AttributedUsage:        attributedTotal,
+		UnattributedSessions:   unattributed,
+		ByBot:                  botEntries,
+		ByModel:                modelEntries,
+	}
 }
