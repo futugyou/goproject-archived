@@ -1,6 +1,8 @@
 package core
 
 import (
+	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -816,6 +818,7 @@ const (
 	BotDelegationAuditActionCanceled
 	BotDelegationAuditActionResultReturned
 	BotDelegationAuditActionGrantCreated
+	BotDelegationAuditActionGrantUpdated
 	BotDelegationAuditActionGrantRevoked
 )
 
@@ -1073,4 +1076,149 @@ type BotGroupReconcileResult struct {
 	SettledCount       int
 	SettledTurns       []BotGroupReconcileItem
 	ActiveOperationIds []string
+}
+
+var ProviderErrorRegex = regexp.MustCompile(
+	`(?i)(\b(?:region\s+(?:is\s+)?not\s+supported|unsupported\s+region|not\s+available\s+in\s+your\s+(?:country|region)|country,\s*region,\s*or\s*territory\s+not\s+supported|insufficient_quota|rate[\s_-]?limit(?:\s+exceeded|\s+reached)?|quota\s+exceeded|invalid_api_key|authentication\s+failed|unauthorized\s+access)\b|(?:\b(?:api|http|provider|request|upstream)\s*(?:error|failed(?:\s+with)?)\b.*?\b(?:401|403|429|500|502|503|504)\b)|(?:\b(?:401|403|429|502|503)\b.*?\b(?:forbidden|unauthorized|too\s+many\s+requests|bad\s+gateway|service\s+unavailable|region)\b)|(?:地区限制|不支持当前地区|所在地区不可用|额度不足|配额已用尽|请求频率超限))`,
+)
+
+var DeliveryEvidencePatterns = []*regexp.Regexp{
+	// URL
+	regexp.MustCompile(`(?i)https?://\S+`),
+
+	// Git commit
+	regexp.MustCompile(`(?i)\bcommit\s+[0-9a-f]{7,40}\b`),
+
+	// Commit hash
+	regexp.MustCompile(`(?i)\b[0-9a-f]{7,40}\s+\(`),
+
+	// Issue / PR
+	regexp.MustCompile(`(?i)#[0-9]{1,6}\b|\bPR\s*#?\d+\b`),
+
+	// Build / Test commands
+	regexp.MustCompile(`(?i)\b(?:dotnet\s+(?:build|test)|npm\s+(?:test|run\s+build)|pytest|cargo\s+test|go\s+(?:test|build)|git\s+(?:commit|diff|push))\b`),
+
+	// Test results
+	regexp.MustCompile(`(?i)\b\d+\s+(?:tests?\s+)?(?:passed|succeeded|failed|skipped)\b`),
+
+	// Chinese test results
+	regexp.MustCompile(`(?:通过|成功)\s*\d+\s*(?:个|项)?\s*(?:测试|用例)`),
+
+	// File paths
+	regexp.MustCompile(`(?i)\b[\w./\\-]+\.(?:cs|awaui|xaml|axaml|ts|tsx|js|jsx|json|xlf|md|yml|yaml|py|rs|go|sh|csproj|slnx|sql)\b`),
+
+	// Diff statistics
+	regexp.MustCompile(`[+-]\d+\s*/\s*[+-]\d+|\+\d+\s+-\d+`),
+
+	// Metadata
+	regexp.MustCompile(`(?i)(?:sha|提交|分支|产物|链接|diff|补丁)\s*[:：]\s*\S+`),
+}
+
+// HasDeliveryEvidence checks whether text contains delivery evidence.
+func HasDeliveryEvidence(s string) bool {
+	if s == "" {
+		return false
+	}
+
+	if strings.Contains(s, "```") {
+		return true
+	}
+
+	for _, pattern := range DeliveryEvidencePatterns {
+		matches := pattern.FindAllStringIndex(s, -1)
+		for _, match := range matches {
+			// Simulate (?<!\w) for issue numbers.
+			// Ignore #123 when preceded by an ASCII word character.
+			if s[match[0]] == '#' && match[0] > 0 {
+				prev := s[match[0]-1]
+				if isWordByte(prev) {
+					continue
+				}
+			}
+
+			return true
+		}
+	}
+
+	return false
+}
+
+func isWordByte(b byte) bool {
+	return b == '_' ||
+		b >= 'a' && b <= 'z' ||
+		b >= 'A' && b <= 'Z' ||
+		b >= '0' && b <= '9'
+}
+
+type BotGroupReplyAssessment struct {
+	IsProviderError   bool
+	Error             string
+	VerificationState BotGroupTurnVerificationState
+	VerificationNote  string
+}
+
+func BotGroupReplyAssessReply(reply string, impactedFiles []BotGroupFileChange) BotGroupReplyAssessment {
+	providerError := TryExtractProviderError(reply)
+	if providerError != "" {
+		return BotGroupReplyAssessment{
+			IsProviderError:   true,
+			Error:             providerError,
+			VerificationState: BotGroupTurnVerificationNone,
+			VerificationNote:  providerError,
+		}
+	}
+
+	if len(impactedFiles) > 0 {
+		return BotGroupReplyAssessment{
+			VerificationState: BotGroupTurnVerificationVerified,
+			VerificationNote:  fmt.Sprintf("%d file(s) changed.", len(impactedFiles)),
+		}
+	}
+
+	reply = strings.TrimSpace(reply)
+	if reply != "" {
+		return BotGroupReplyAssessment{
+			VerificationState: BotGroupTurnVerificationNeedsVerification,
+			VerificationNote:  "Empty reply; no delivery evidence recorded.",
+		}
+	}
+
+	if HasDeliveryEvidence(reply) {
+		return BotGroupReplyAssessment{
+			VerificationState: BotGroupTurnVerificationVerified,
+			VerificationNote:  "Reply contains concrete delivery evidence.",
+		}
+	}
+
+	return BotGroupReplyAssessment{
+		VerificationState: BotGroupTurnVerificationNeedsVerification,
+		VerificationNote:  "Reply lacks concrete delivery evidence (files, test results, commit, or artifact).",
+	}
+}
+
+const MaxErrorOnlyReplyLength = 420
+
+func TryExtractProviderError(reply string) string {
+	reply = strings.TrimSpace(reply)
+	if reply == "" {
+		return ""
+	}
+
+	if len(reply) > MaxErrorOnlyReplyLength || strings.Contains(reply, "```") {
+		return ""
+	}
+
+	if !ProviderErrorRegex.MatchString(reply) {
+		return ""
+	}
+
+	firstLine := reply
+	s := strings.Split(reply, "\r\n")
+	if len(s) > 0 {
+		firstLine = s[0]
+	}
+	if len(firstLine) > 200 {
+		return firstLine[:200] + "..."
+	}
+	return firstLine
 }
