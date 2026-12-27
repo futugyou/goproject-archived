@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -1221,4 +1222,164 @@ func TryExtractProviderError(reply string) string {
 		return firstLine[:200] + "..."
 	}
 	return firstLine
+}
+
+type BotTokenUsageBucket struct {
+	NonCachedInputTokens int64
+	CacheReadTokens      int64
+	CacheCreationTokens  int64
+	OutputTokens         int64
+	EstimatedCostUsd     int64
+}
+
+func (b *BotTokenUsageBucket) TotalTokens() int64 {
+	return b.NonCachedInputTokens + b.CacheReadTokens + b.CacheCreationTokens + b.OutputTokens
+}
+
+func (b *BotTokenUsageBucket) HasUsage() bool {
+	return b.TotalTokens() > 0 || b.EstimatedCostUsd > 0
+}
+
+func (b *BotTokenUsageBucket) Add(usage BotTurnTokenUsage) BotTokenUsageBucket {
+	cost := usage.EstimatedCostUsd + b.EstimatedCostUsd
+	return BotTokenUsageBucket{
+		NonCachedInputTokens: b.NonCachedInputTokens + max(0, usage.InputTokens),
+		CacheReadTokens:      b.CacheReadTokens + max(0, usage.CacheReadTokens),
+		CacheCreationTokens:  b.CacheCreationTokens + max(0, usage.CacheCreationTokens),
+		OutputTokens:         b.OutputTokens + max(0, usage.OutputTokens),
+		EstimatedCostUsd:     cost,
+	}
+}
+
+type BotRoleUsageEntry struct {
+	BotId           string
+	BotName         string
+	AgentId         string
+	TurnCount       int
+	RetryCount      int
+	FailedCount     int
+	ExecutionTime   time.Time
+	AttributedUsage BotTokenUsageBucket
+}
+
+type BotModelUsageEntry struct {
+	ModelId         string
+	TurnCount       int
+	AttributedUsage BotTokenUsageBucket
+}
+
+type BotUnattributedSessionEntry struct {
+	OperationId   string
+	BotId         string
+	BotName       string
+	ModelId       string
+	Note          string
+	SessionTokens BotTokenUsageBucket
+}
+
+type BotWorkItemSubRunEntry struct {
+	Id          string
+	BotId       string
+	BotName     string
+	AgentId     string
+	CreatedAt   time.Time
+	StartedAt   *time.Time
+	CompletedAt *time.Time
+	IsFailed    bool
+	IsRetry     bool
+	Usage       *BotTurnTokenUsage
+}
+
+type BotWorkItemMetrics struct {
+	WorkItemId             string
+	WorkItemNumber         int
+	Title                  string
+	WallElapsed            time.Duration
+	EffectiveExecutionTime time.Duration
+	QueuedTime             time.Duration
+	WaitingTime            time.Duration
+	RetryTime              time.Duration
+	TotalTurns             int
+	CompletedTurns         int
+	VerifiedTurns          int
+	NeedsVerificationTurns int
+	UnconfirmedTurns       int
+	FailedTurns            int
+	RetryCount             int
+	DuplicateDispatchCount int
+	ScheduledSentCount     int
+	CoalescedWakeupCount   int
+	ScheduledFailedCount   int
+	ScheduledMissedCount   int
+	AttributedUsage        BotTokenUsageBucket
+	UnattributedSessions   []BotUnattributedSessionEntry
+	ByBot                  []BotRoleUsageEntry
+	ByModel                []BotModelUsageEntry
+}
+
+func (b *BotWorkItemMetrics) HasAnyActivity() bool {
+	return b.TotalTurns > 0 || b.ScheduledSentCount > 0 || b.CoalescedWakeupCount > 0 || b.ScheduledFailedCount > 0 || b.ScheduledMissedCount > 0 || b.AttributedUsage.HasUsage() || len(b.UnattributedSessions) > 0
+}
+
+func (b *BotWorkItemMetrics) FormatCompactSummary(zh bool) string {
+	parts := []string{}
+	if b.EffectiveExecutionTime > 0 {
+		if zh {
+			parts = append(parts, fmt.Sprintf("执行 %s", BotWorkItemMetricsFormatDuration(b.EffectiveExecutionTime)))
+		} else {
+			parts = append(parts, fmt.Sprintf("exec %s", BotWorkItemMetricsFormatDuration(b.EffectiveExecutionTime)))
+		}
+	} else if b.WallElapsed > 0 && b.HasAnyActivity() {
+		if zh {
+			parts = append(parts, fmt.Sprintf("耗时 %s", BotWorkItemMetricsFormatDuration(b.WallElapsed)))
+		} else {
+			parts = append(parts, fmt.Sprintf("elapsed %s", BotWorkItemMetricsFormatDuration(b.WallElapsed)))
+		}
+	}
+
+	if b.CoalescedWakeupCount > 0 {
+		if zh {
+			parts = append(parts, fmt.Sprintf("已合并唤醒 %d", b.CoalescedWakeupCount))
+		} else {
+			parts = append(parts, fmt.Sprintf("coalesced %d", b.CoalescedWakeupCount))
+		}
+	}
+
+	if b.AttributedUsage.HasUsage() {
+		parts = append(parts, fmt.Sprintf("%s tok", BotWorkItemMetricsFormatTokens(b.AttributedUsage.TotalTokens())))
+	} else if len(b.UnattributedSessions) > 0 {
+		if zh {
+			parts = append(parts, fmt.Sprintf("共享会话×%d", len(b.UnattributedSessions)))
+		} else {
+			parts = append(parts, fmt.Sprintf("%d shared", len(b.UnattributedSessions)))
+		}
+	}
+
+	return strings.Join(parts, " · ")
+}
+
+func BotWorkItemMetricsFormatTokens(tokens int64) string {
+	if tokens >= 1_000_000 {
+		return fmt.Sprintf("%.1fM", float64(tokens)/1_000_000.0)
+	}
+	if tokens >= 1_000 {
+		return fmt.Sprintf("%.1fk", float64(tokens)/1_000.0)
+	}
+	return fmt.Sprintf("%d", tokens)
+}
+
+func BotWorkItemMetricsFormatDuration(span time.Duration) string {
+	if span < 0 {
+		span = 0
+	}
+
+	if span >= time.Hour {
+		return fmt.Sprintf("%dh %dm", int(span.Hours()), int(span.Minutes())%60)
+	}
+
+	if span >= time.Minute {
+		return fmt.Sprintf("%dm %ds", int(span.Minutes()), int(span.Seconds())%60)
+	}
+
+	return fmt.Sprintf("%ds", int(math.Round(span.Seconds())))
 }
