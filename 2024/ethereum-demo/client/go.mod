@@ -3,7 +3,7 @@ module github.com/futugyousuzu/ethereum-demo
 go 1.26.0
 
 require (
-	github.com/ethereum/go-ethereum v1.17.11
+	github.com/ethereum/go-ethereum v1.17.12
 	golang.org/x/crypto v0.62.0
 )
 
