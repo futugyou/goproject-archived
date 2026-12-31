@@ -1,8 +1,6 @@
 module github.com/futugyou/openclaw
 
-go 1.26.10
-
-require github.com/google/uuid v1.6.0
+go 1.27.0
 
 require (
 	charm.land/bubbles/v2 v2.2.2
@@ -12,10 +10,11 @@ require (
 	github.com/coder/websocket v1.8.17
 	github.com/eclipse/paho.golang v0.24.0
 	github.com/emersion/go-imap/v2 v2.0.0-beta.10
-	github.com/flosch/pongo2/v7 v7.0.0-alpha.1
+	github.com/flosch/pongo2/v7 v7.0.0
 	github.com/futugyou/extensions_ai v0.0.1
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510
+	github.com/google/uuid v1.6.0
 	github.com/hibiken/asynq v0.26.0
 	github.com/jackc/pgx/v5 v5.14.0
 	github.com/jinzhu/copier v0.4.0
